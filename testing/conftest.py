@@ -78,6 +78,38 @@ def pytest_addoption(parser):
         default=os.environ.get("ATHENA_EVAL_JUDGE", "ollama"),
         help="Which LLM judge to use for eval scenarios (default: $ATHENA_EVAL_JUDGE or ollama).",
     )
+    # Performance budgets. pytest only reads pytest_addoption from
+    # conftest.py files and plugins, never from test modules, so these
+    # must live here for `--chat-latency-budget` etc. to be accepted.
+    perf = parser.getgroup("athena-perf", "Athena performance budgets")
+    perf.addoption(
+        "--chat-latency-budget",
+        action="store",
+        type=float,
+        default=5.0,
+        help="p95 chat latency budget in seconds (default: 5.0).",
+    )
+    perf.addoption(
+        "--chat-latency-iterations",
+        action="store",
+        type=int,
+        default=20,
+        help="Number of chat turns to time (default: 20).",
+    )
+    perf.addoption(
+        "--embedding-budget",
+        action="store",
+        type=float,
+        default=5.0,
+        help="Embedding throughput budget for 100 texts in seconds (default: 5).",
+    )
+    perf.addoption(
+        "--indexing-budget",
+        action="store",
+        type=float,
+        default=30.0,
+        help="Indexing latency budget in seconds (default: 30).",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
