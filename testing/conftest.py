@@ -160,7 +160,7 @@ async def registered_user(unauth_client):
     password = "Testpass!234"
     resp = await unauth_client.post(
         "/api/auth/register",
-        json={"email": email, "password": password, "name": "pytest"},
+        json={"email": email, "password": password},
     )
     resp.raise_for_status()
     user = resp.json()

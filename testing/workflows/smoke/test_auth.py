@@ -21,7 +21,7 @@ async def test_register_then_login(unauth_client):
 
     r = await unauth_client.post(
         "/api/auth/register",
-        json={"email": email, "password": password, "name": "smoke"},
+        json={"email": email, "password": password},
     )
     assert r.status_code == 200, r.text
     user = r.json()
@@ -43,7 +43,7 @@ async def test_login_with_wrong_password_is_401(unauth_client):
     email = f"smoke+{uuid.uuid4().hex[:8]}@example.com"
     await unauth_client.post(
         "/api/auth/register",
-        json={"email": email, "password": "Right!pass1", "name": "smoke"},
+        json={"email": email, "password": "Right!pass1"},
     )
     r = await unauth_client.post(
         "/api/auth/login-json",

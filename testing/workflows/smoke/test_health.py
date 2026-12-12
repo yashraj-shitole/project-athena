@@ -6,6 +6,8 @@ These run against a live api container (the dev stack started by
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
@@ -43,19 +45,46 @@ async def test_model_returns_active_config(unauth_client):
     assert isinstance(data["embedding_dim"], int) and data["embedding_dim"] > 0
 
 
-async def test_metrics_returns_cache_counters(unauth_client):
+async def test_metrics_requires_auth(unauth_client):
+    # /metrics is admin-gated (backend/app/api/health.py).
     r = await unauth_client.get("/metrics")
-    assert r.status_code == 200
+    assert r.status_code == 401
+
+
+async def test_metrics_forbidden_for_non_admin(authed_client):
+    r = await authed_client.get("/metrics")
+    assert r.status_code == 403
+
+
+async def test_metrics_returns_cache_counters(unauth_client):
+    """An admin (listed in ATHENA_ADMIN_EMAILS) gets the cache counters.
+
+    CI sets ATHENA_SMOKE_ADMIN_EMAIL to an address that is also in the
+    api's ATHENA_ADMIN_EMAILS; without it this test is skipped.
+    """
+    email = os.environ.get("ATHENA_SMOKE_ADMIN_EMAIL")
+    if not email:
+        pytest.skip("ATHENA_SMOKE_ADMIN_EMAIL not set")
+    password = "Admin!pass123"
+    # Register if new; a repeat run gets a 400 for the existing email.
+    r = await unauth_client.post(
+        "/api/auth/register", json={"email": email, "password": password}
+    )
+    assert r.status_code in (200, 400), r.text
+    r = await unauth_client.post(
+        "/api/auth/login-json", json={"email": email, "password": password}
+    )
+    assert r.status_code == 200, r.text
+    token = r.json()["access_token"]
+
+    r = await unauth_client.get(
+        "/metrics", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert r.status_code == 200, r.text
     data = r.json()
-    # The endpoint may return a dict (Prometheus-shaped) or a list —
-    # be lenient; only assert that *some* counters are present.
-    if isinstance(data, dict):
-        # At least one of the standard counters is exposed.
-        assert any(
-            k in data for k in ("cache_hits", "cache_misses", "cache_hit_rate")
-        )
-    else:
-        assert isinstance(data, list) and len(data) >= 1
+    for key in ("hits", "misses", "hit_rate", "total"):
+        assert key in data, f"missing metrics field: {key}"
+    assert data["total"] == data["hits"] + data["misses"]
 
 
 async def test_docs_serves_openapi(unauth_client):
