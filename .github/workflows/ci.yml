@@ -57,7 +57,8 @@ jobs:
       ollama:
         image: ollama/ollama:latest
         ports: ["11434:11434"]
-        options: --health-cmd "curl -fsS http://localhost:11434/api/tags" --health-interval 5s --health-timeout 5s --health-retries 10
+        # The ollama/ollama image has no curl; its own CLI queries the server.
+        options: --health-cmd "ollama list" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -140,7 +141,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -r backend/requirements.txt
+      - run: pip install -r backend/requirements.txt coverage
       - name: Coverage report
         run: |
           cd backend && coverage run -m pytest && coverage xml -o ../testing/coverage/coverage.xml
