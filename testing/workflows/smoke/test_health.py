@@ -70,7 +70,7 @@ async def test_metrics_returns_cache_counters(unauth_client):
     r = await unauth_client.post(
         "/api/auth/register", json={"email": email, "password": password}
     )
-    assert r.status_code in (200, 400), r.text
+    assert r.status_code in (201, 400), r.text
     r = await unauth_client.post(
         "/api/auth/login-json", json={"email": email, "password": password}
     )

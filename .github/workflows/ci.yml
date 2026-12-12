@@ -87,7 +87,8 @@ jobs:
           # Lets the /metrics smoke test sign in as an admin.
           ATHENA_ADMIN_EMAILS: '["smoke-admin@example.com"]'
         run: |
-          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 &
+          mkdir -p "$RUNNER_TEMP"
+          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 > "$RUNNER_TEMP/api.log" 2>&1 &
           for i in 1 2 3 4 5 6 7 8 9 10; do
             if curl -fsS http://localhost:8000/health; then break; fi
             sleep 3
@@ -98,6 +99,9 @@ jobs:
         run: cd testing && python -m pytest workflows/smoke -ra --tb=short
       - name: Security tests
         run: cd testing && python -m pytest workflows/security -ra --tb=short
+      - name: Show api log
+        if: failure()
+        run: tail -n 300 "$RUNNER_TEMP/api.log" || true
 
   # ---------------------------------------------------------------------
   # 3. LLM-as-judge evals (Ollama)

@@ -27,7 +27,7 @@ async def test_user_cannot_see_other_users_documents(unauth_client, authed_clien
         json={"email": f"rbac+{uuid.uuid4().hex[:8]}@example.com",
               "password": "Rbac!pass1"},
     )
-    assert r.status_code == 200
+    assert r.status_code == 201, r.text
     r = await unauth_client.post(
         "/api/auth/login-json",
         json={"email": r.json()["email"], "password": "Rbac!pass1"},
@@ -55,7 +55,7 @@ async def test_user_cannot_access_other_users_conversation(unauth_client, authed
         json={"email": f"rbac+{uuid.uuid4().hex[:8]}@example.com",
               "password": "Rbac!pass1"},
     )
-    assert r.status_code == 200
+    assert r.status_code == 201, r.text
     r = await unauth_client.post(
         "/api/auth/login-json",
         json={"email": r.json()["email"], "password": "Rbac!pass1"},

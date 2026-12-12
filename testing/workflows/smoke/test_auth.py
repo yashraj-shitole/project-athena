@@ -23,7 +23,7 @@ async def test_register_then_login(unauth_client):
         "/api/auth/register",
         json={"email": email, "password": password},
     )
-    assert r.status_code == 200, r.text
+    assert r.status_code == 201, r.text
     user = r.json()
     assert user["email"] == email
     assert "id" in user
@@ -66,13 +66,19 @@ async def test_me_with_token_returns_user(unauth_client, auth_pair):
     assert "email" in me
 
 
-async def test_refresh_returns_new_token(unauth_client, auth_pair):
-    _user, headers = auth_pair
-    # The auth_pair fixture already produced tokens via login; we
-    # call /refresh with the access token. The endpoint may accept
-    # either token; check both shapes the API supports.
-    r = await unauth_client.post("/api/auth/refresh", headers=headers)
-    assert r.status_code in (200, 401)
-    if r.status_code == 200:
-        body = r.json()
-        assert "access_token" in body
+async def test_refresh_returns_new_token(unauth_client, registered_user):
+    # /refresh takes the refresh token in the JSON body and rotates it.
+    r = await unauth_client.post(
+        "/api/auth/login-json",
+        json={"email": registered_user["email"], "password": registered_user["_password"]},
+    )
+    assert r.status_code == 200, r.text
+    tokens = r.json()
+
+    r = await unauth_client.post(
+        "/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["access_token"]
+    assert body["refresh_token"] != tokens["refresh_token"]
