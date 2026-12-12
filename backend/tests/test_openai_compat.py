@@ -357,7 +357,9 @@ def await_prov_cleanup(prov):
     can still construct + close a provider."""
     import asyncio
 
-    asyncio.get_event_loop().run_until_complete(prov.aclose())
+    # asyncio.run makes a fresh loop; get_event_loop() raises once
+    # pytest-asyncio has cleared the main thread's loop.
+    asyncio.run(prov.aclose())
 
 
 # --- list_models() and health_check() -----------------------------------

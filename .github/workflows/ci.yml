@@ -57,7 +57,8 @@ jobs:
       ollama:
         image: ollama/ollama:latest
         ports: ["11434:11434"]
-        options: --health-cmd "curl -fsS http://localhost:11434/api/tags" --health-interval 5s --health-timeout 5s --health-retries 10
+        # The ollama/ollama image has no curl; its own CLI queries the server.
+        options: --health-cmd "ollama list" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -72,21 +73,35 @@ jobs:
             fi
             sleep 3
           done
-          docker exec $HOSTNAME ollama pull qwen2.5:1.5b-instruct || true
+          # $HOSTNAME is the runner VM, not the Ollama service container.
+          docker exec ${{ job.services.ollama.id }} ollama pull qwen2.5:1.5b-instruct
       - name: Apply schema
         run: |
           PGPASSWORD=athena psql -h localhost -U athena -d athena -f infra/init.sql || true
       - name: Start api
+        env:
+          # Smoke + security tests register and log in many users from one
+          # IP; the default caps (3 and 10 per minute) are meant for prod.
+          ATHENA_RATE_LIMIT_REGISTER_PER_MIN: "1000"
+          ATHENA_RATE_LIMIT_LOGIN_PER_MIN: "1000"
+          # Lets the /metrics smoke test sign in as an admin.
+          ATHENA_ADMIN_EMAILS: '["smoke-admin@example.com"]'
         run: |
-          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 &
+          mkdir -p "$RUNNER_TEMP"
+          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 > "$RUNNER_TEMP/api.log" 2>&1 &
           for i in 1 2 3 4 5 6 7 8 9 10; do
             if curl -fsS http://localhost:8000/health; then break; fi
             sleep 3
           done
       - name: Smoke tests
+        env:
+          ATHENA_SMOKE_ADMIN_EMAIL: smoke-admin@example.com
         run: cd testing && python -m pytest workflows/smoke -ra --tb=short
       - name: Security tests
         run: cd testing && python -m pytest workflows/security -ra --tb=short
+      - name: Show api log
+        if: failure()
+        run: tail -n 300 "$RUNNER_TEMP/api.log" || true
 
   # ---------------------------------------------------------------------
   # 3. LLM-as-judge evals (Ollama)
@@ -115,7 +130,13 @@ jobs:
           python-version: "3.11"
       - run: pip install -r backend/requirements.txt
       - name: Pull the model
-        run: docker exec $HOSTNAME ollama pull qwen2.5:1.5b-instruct || true
+        # $HOSTNAME is the runner VM, not the Ollama service container.
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS http://localhost:11434/api/tags >/dev/null && break
+            sleep 3
+          done
+          docker exec ${{ job.services.ollama.id }} ollama pull qwen2.5:1.5b-instruct || true
       - name: Start api
         run: |
           cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 &
@@ -140,7 +161,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -r backend/requirements.txt
+      - run: pip install -r backend/requirements.txt coverage
       - name: Coverage report
         run: |
           cd backend && coverage run -m pytest && coverage xml -o ../testing/coverage/coverage.xml

@@ -18,14 +18,6 @@ import pytest
 pytestmark = [pytest.mark.perf, pytest.mark.integration, pytest.mark.slow]
 
 
-def pytest_addoption(parser):
-    parser.addoption(
-        "--indexing-budget",
-        action="store",
-        type=float,
-        default=30.0,
-        help="Indexing latency budget in seconds (default: 30).",
-    )
 
 
 async def test_indexing_speed(authed_client, request):

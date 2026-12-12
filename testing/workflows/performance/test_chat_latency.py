@@ -17,21 +17,6 @@ import pytest
 pytestmark = [pytest.mark.perf, pytest.mark.slow]
 
 
-def pytest_addoption(parser):
-    parser.addoption(
-        "--chat-latency-budget",
-        action="store",
-        type=float,
-        default=5.0,
-        help="p95 latency budget in seconds (default: 5.0).",
-    )
-    parser.addoption(
-        "--chat-latency-iterations",
-        action="store",
-        type=int,
-        default=20,
-        help="Number of chat turns to time (default: 20).",
-    )
 
 
 async def test_chat_latency_p95(authed_client, request):

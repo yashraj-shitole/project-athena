@@ -35,10 +35,10 @@ async def test_login_with_sql_injection_payload_is_400_or_401(unauth_client, pay
 
 
 async def test_register_with_sql_injection_email_is_handled_safely(unauth_client):
-    payload = {"email": "x'; DROP TABLE users;--@example.com", "password": "Test!1abc", "name": "x"}
+    payload = {"email": "x'; DROP TABLE users;--@example.com", "password": "Test!1abc"}
     r = await unauth_client.post("/api/auth/register", json=payload)
-    # Either 200 (registered as a literal string) or 400/422 (rejected).
-    assert r.status_code in (200, 400, 422)
+    # Either 201 (registered as a literal string) or 400/422 (rejected).
+    assert r.status_code in (201, 400, 422)
 
 
 async def test_chat_with_sql_injection_in_message_does_not_crash(authed_client):

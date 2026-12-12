@@ -72,10 +72,6 @@ async def set_ingest_bulk_load_gucs(session: AsyncSession) -> None:
     """Set transaction-local GUCs that speed up HNSW bulk-load during
     the per-batch chunk COPY.
 
-    - ``hnsw.ef_insert`` lowered (default 40 → 10): insert-time graph
-      search depth. ~2-4x faster HNSW inserts; search recall is governed
-      separately by ``hnsw.ef_search`` (left at its default), so this
-      is a pure insert-side win.
     - ``maintenance_work_mem`` raised (typically 64MB → 256MB): HNSW
       graph build is memory-hungry.
 
@@ -103,12 +99,10 @@ async def set_ingest_bulk_load_gucs(session: AsyncSession) -> None:
         return
     if dialect != "postgresql":
         return
-    ef_insert = settings.INGEST_HNSW_EF_INSERT
-    if ef_insert and ef_insert > 0:
-        await session.execute(
-            text("SELECT set_config('hnsw.ef_insert', :value, true)"),
-            {"value": str(int(ef_insert))},
-        )
+    # pgvector has no ``hnsw.ef_insert`` setting (insert-time search depth
+    # is the index's ``ef_construction``), and Postgres rejects unknown
+    # ``hnsw.*`` names, which failed every ingest. INGEST_HNSW_EF_INSERT
+    # is kept only so existing env files still load; it is ignored.
     work_mem = (settings.INGEST_MAINTENANCE_WORK_MEM or "").strip()
     if work_mem:
         await session.execute(

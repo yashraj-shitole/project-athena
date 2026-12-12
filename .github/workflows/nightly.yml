@@ -29,7 +29,14 @@ jobs:
         with: { python-version: "3.11" }
       - run: pip install -r backend/requirements.txt
       - name: Pull model
-        run: docker exec $HOSTNAME ollama pull qwen2.5:1.5b-instruct || true
+        # $HOSTNAME is the runner VM here, not the ollama service container,
+        # so the old command never pulled the model. Target the service by id.
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS http://localhost:11434/api/tags >/dev/null && break
+            sleep 3
+          done
+          docker exec ${{ job.services.ollama.id }} ollama pull qwen2.5:1.5b-instruct
       - name: Start api
         run: |
           cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 &
@@ -46,7 +53,7 @@ jobs:
           pip install locust
           cd testing && locust -f workflows/performance/locustfile.py \
             --host=http://localhost:8000 --headless -u 50 -r 10 -t 120s \
-            --csv=../reports/locust
+            --csv=reports/locust
       - name: Upload perf artifacts
         uses: actions/upload-artifact@v4
         with:
