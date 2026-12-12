@@ -11,7 +11,8 @@ from __future__ import annotations
 import uuid
 from typing import List
 
-from sqlalchemy import text
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -60,6 +61,10 @@ async def search_vector(
         ORDER BY c.embedding <=> :qvec
         LIMIT :limit
         """
+    ).bindparams(
+        # asyncpg has no codec for the vector type and wants its text form;
+        # pgvector's Vector type turns the Python list into "[x,y,...]".
+        bindparam("qvec", type_=Vector(expected)),
     )
     rows = await session.execute(
         sql, {"qvec": query_embedding, "uid": user_id, "limit": top_k}

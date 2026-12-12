@@ -222,8 +222,8 @@ async def ingest_document(
         await set_rls_user(session, user_id)
         await store.delete_existing_chunks(session, document_id, user_id)
         # Tune HNSW bulk-load for this transaction (SET LOCAL — resets
-        # at the final commit). Lower ef_insert + a bigger
-        # maintenance_work_mem make the per-batch COPY's HNSW index
+        # at the final commit). A bigger
+        # maintenance_work_mem makes the per-batch COPY's HNSW index
         # maintenance cheaper; retrieval ef_search is untouched. No-op
         # on SQLite.
         await store.set_ingest_bulk_load_gucs(session)

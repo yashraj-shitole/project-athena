@@ -160,6 +160,9 @@ class Settings(BaseSettings):
     # (use server default). `ingest_maintenance_work_mem` raises the
     # per-transaction memory cap HNSW build uses (Postgres default is
     # typically 64MB). Empty = skip. Non-Postgres dialects ignore both.
+    # NOTE: `ingest_hnsw_ef_insert` is ignored. pgvector has no
+    # `hnsw.ef_insert` setting, and setting it failed every ingest. The
+    # field stays so existing env files still load.
     ingest_hnsw_ef_insert: int = 10
     ingest_maintenance_work_mem: str = "256MB"
 
