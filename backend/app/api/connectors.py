@@ -37,7 +37,7 @@ from app.api._connector_helpers import to_public
 from app.api.dependencies import CurrentUserId, DbSession
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.core.ssrf import assert_safe_url
+from app.core.ssrf import SSRFError, assert_safe_url
 from app.models.connector import (
     AUTH_BEARER,
     ModelConnector,
@@ -127,6 +127,17 @@ _TEMPLATES: List[ConnectorTemplate] = [
 ]
 
 
+def _check_base_url(url: str, *, allow_loopback: bool) -> None:
+    """SSRF guard for a connector's base_url; a blocked URL is a 400."""
+    try:
+        assert_safe_url(url, allow_loopback=allow_loopback)
+    except SSRFError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"base_url not allowed: {exc}",
+        ) from exc
+
+
 @router.get("/templates", response_model=List[ConnectorTemplate])
 async def list_templates() -> List[ConnectorTemplate]:
     return _TEMPLATES
@@ -195,7 +206,7 @@ async def create_connector(
 ) -> ModelConnectorPublic:
     # SSRF: validate the URL before encrypting the key or persisting
     # anything. `allow_loopback=True` for self-hosted Ollama etc.
-    assert_safe_url(payload.base_url, allow_loopback=True)
+    _check_base_url(payload.base_url, allow_loopback=True)
 
     # C-2 (Critical) — admin-shared rows are create-only and
     # admin-gated. The ``connectors_iso`` RLS policy is
@@ -349,7 +360,7 @@ async def update_connector(
             row.api_key_preview = crypto.mask_for_ui(api_key)
         # Empty / None → leave the key alone.
     if "base_url" in data and data["base_url"]:
-        assert_safe_url(data["base_url"], allow_loopback=True)
+        _check_base_url(data["base_url"], allow_loopback=True)
         row.base_url = data["base_url"]
 
     # H-22 (High) — explicit allowlist replaces the
@@ -604,7 +615,7 @@ async def test_connector(
     # risk surface as creating a connector, and create requires
     # auth. We do not call into the DB here; we only need a valid
     # JWT, not a particular user state.
-    assert_safe_url(payload.base_url, allow_loopback=True)
+    _check_base_url(payload.base_url, allow_loopback=True)
     adapter = _build_adapter_from_payload(payload)
     try:
         report = await adapter.health_check()

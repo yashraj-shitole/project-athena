@@ -35,7 +35,8 @@ async def test_unauthenticated_post_does_not_set_session_cookie(unauth_client):
 
 async def test_get_requests_do_not_require_csrf_token(unauth_client):
     """GET /health and /model must work without a token AND without
-    a CSRF token (the API doesn't use CSRF tokens)."""
-    for path in ("/health", "/model", "/metrics", "/openapi.json"):
+    a CSRF token (the API doesn't use CSRF tokens). /metrics is left
+    out because it is admin-only."""
+    for path in ("/health", "/model", "/openapi.json"):
         r = await unauth_client.get(path)
         assert r.status_code == 200, f"{path} returned {r.status_code}"
