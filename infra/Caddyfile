@@ -1,0 +1,26 @@
+# Project Athena — public HTTPS entry point (production).
+#
+# Caddy obtains and renews a Let's Encrypt certificate for $ATHENA_DOMAIN
+# automatically (HTTP-01 on port 80 / TLS-ALPN on 443), redirects HTTP to
+# HTTPS, and proxies everything to the nginx container, which serves the
+# SPA and reverse-proxies the API.
+{
+	email {$ACME_EMAIL}
+}
+
+{$ATHENA_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy nginx:80 {
+		# Overwrite (never trust) any client-sent value. nginx turns this
+		# into $remote_addr and the API rate-limits on it.
+		header_up X-Real-IP {remote_host}
+		# Chat responses stream token by token; pass them through at once.
+		flush_interval -1
+	}
+}

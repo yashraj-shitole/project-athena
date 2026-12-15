@@ -37,6 +37,7 @@ Phase 1 MVP — functional. All FR-01…39 functional requirements are implement
 | You want to … | Read |
 |---|---|
 | Run it locally | [quickstart.md](quickstart.md) |
+| Host it in production for free (Oracle Cloud) | [deployment/oracle-free-tier.md](deployment/oracle-free-tier.md) |
 | Use the build / debug / test scripts | [development/DeveloperScripts.md](development/DeveloperScripts.md) |
 | Understand the API | [api.md](api.md) |
 | Understand the LLM orchestration | [architecture/orchestrator.md](architecture/orchestrator.md) |
