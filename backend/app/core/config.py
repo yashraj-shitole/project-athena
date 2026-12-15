@@ -129,11 +129,13 @@ class Settings(BaseSettings):
     embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
     # Inference engine for the embedding model. "torch" (default) runs
     # sentence-transformers on PyTorch. "onnx" runs the model's ONNX
-    # export on ONNX Runtime, usually 1.5-3x faster on CPU with the
-    # same vectors (fp32). Falls back to torch if the ONNX file or
-    # onnxruntime is missing. `embedding_onnx_file` picks the export
-    # inside the model repo (e.g. "onnx/model_qint8_avx512.onnx" for an
-    # int8 build: faster again, vectors shift slightly).
+    # export on ONNX Runtime with the same vectors (fp32); it needs
+    # `pip install onnxruntime` and the export downloaded, and falls
+    # back to torch if either is missing. Measure before switching: on
+    # the benchmark machine it was not faster than torch for chunks.
+    # `embedding_onnx_file` picks the export inside the model repo
+    # (e.g. "onnx/model_qint8_avx512.onnx" for an int8 build, which
+    # changes the vectors slightly).
     embedding_backend: str = "torch"
     embedding_onnx_file: str = "onnx/model.onnx"
     keyword_min_sim: float = 0.15  # cosine threshold for keyword on-topic filter

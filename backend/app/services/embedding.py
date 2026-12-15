@@ -26,6 +26,8 @@ from app.core.config import settings
 from app.core.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover
+    from concurrent.futures import ThreadPoolExecutor
+
     from sentence_transformers import SentenceTransformer
 
 log = get_logger(__name__)
@@ -297,18 +299,67 @@ async def encode_batched(
     return out
 
 
-def encode_phrases(batch: list[str], normalize: bool) -> np.ndarray:
-    """Encode short keyword phrases. They are a handful of tokens each,
-    so a large batch amortises per-call overhead without much padding."""
-    model = get_model()
-    vecs = model.encode(
+_PHRASE_BATCH = 256
+_phrase_pool: Optional["ThreadPoolExecutor"] = None
+_phrase_pool_lock = threading.Lock()
+
+
+def _phrase_executor(workers: int) -> "ThreadPoolExecutor":
+    global _phrase_pool
+    if _phrase_pool is None:
+        with _phrase_pool_lock:
+            if _phrase_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _phrase_pool = ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="phrase-encode"
+                )
+    return _phrase_pool
+
+
+def _encode_phrase_slice(batch: list[str], normalize: bool) -> np.ndarray:
+    vecs = get_model().encode(
         batch,
-        batch_size=256,
+        batch_size=_PHRASE_BATCH,
         convert_to_numpy=True,
         show_progress_bar=False,
         normalize_embeddings=normalize,
     )
-    return vecs.astype(np.float32, copy=False)
+    return np.asarray(vecs, dtype=np.float32)
+
+
+def encode_phrases(batch: list[str], normalize: bool) -> np.ndarray:
+    """Encode short keyword phrases.
+
+    Phrases are a handful of tokens each, so a large batch amortises
+    per-call overhead without much padding. Once the embed workers have
+    capped each encode's intra-op threads to ``cpu // workers``, one
+    encode uses only a slice of the CPU, so a large phrase list is cut
+    into ``workers`` length-sorted slices and encoded concurrently (the
+    model releases the GIL in the matmul). Output rows match ``batch``.
+    """
+    n = len(batch)
+    workers = resolve_embed_workers()
+    if n < 2 * _PHRASE_BATCH or workers <= 1:
+        return _encode_phrase_slice(batch, normalize)
+    # Length-sorted contiguous slices keep padding low inside each one.
+    order = sorted(range(n), key=lambda i: len(batch[i]))
+    parts = min(workers, (n + _PHRASE_BATCH - 1) // _PHRASE_BATCH)
+    step = (n + parts - 1) // parts
+    slices = [order[i : i + step] for i in range(0, n, step)]
+    pool = _phrase_executor(workers)
+    futures = [
+        pool.submit(_encode_phrase_slice, [batch[i] for i in idx], normalize)
+        for idx in slices
+    ]
+    out: Optional[np.ndarray] = None
+    for idx, fut in zip(slices, futures):
+        vecs = fut.result()
+        if out is None:
+            out = np.empty((n, vecs.shape[1]), dtype=np.float32)
+        out[idx] = vecs
+    assert out is not None
+    return out
 
 
 class VectorCache:

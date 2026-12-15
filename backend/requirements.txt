@@ -53,7 +53,6 @@ chardet==7.4.3                 # CSV encoding detection
 numpy==2.4.6
 scikit-learn==1.9.0
 sentence-transformers==5.6.1   # all-MiniLM-L6-v2 (384-dim)
-onnxruntime==1.32.0            # optional embedding backend (ATHENA_EMBEDDING_BACKEND=onnx), MIT
 nltk==3.10.0
 tiktoken==0.13.0                # token counting for budget enforcement
 

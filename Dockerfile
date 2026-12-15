@@ -78,12 +78,6 @@ ENV HF_HOME=/opt/hf-cache \
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')" \
  || echo "WARN: embedding model pre-download failed; will be fetched on first use"
 
-# Also bake the model's ONNX export and tokenizer, used when
-# ATHENA_EMBEDDING_BACKEND=onnx (ONNX Runtime instead of PyTorch). The
-# runtime is offline (HF_HUB_OFFLINE=1), so the files must be here.
-RUN python -c "from huggingface_hub import hf_hub_download as d; [d('sentence-transformers/all-MiniLM-L6-v2', f) for f in ('onnx/model.onnx', 'tokenizer.json', 'tokenizer_config.json', 'sentence_bert_config.json')]" \
- || echo "WARN: ONNX model pre-download failed; the onnx backend will fall back to torch"
-
 # Pre-bake tiktoken's cl100k_base BPE encoding. app/services/text.py calls
 # tiktoken.get_encoding("cl100k_base") at module import (i.e. at app STARTUP,
 # not only at ingestion), so without this the read-only container would

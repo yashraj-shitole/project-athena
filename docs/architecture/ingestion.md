@@ -76,7 +76,7 @@ Each chunk's `char_start`/`char_end` point at its exact span in the cleaned text
 
 Each chunk is encoded with `all-MiniLM-L6-v2` (384-dim, L2-normalised). The embedding model is loaded lazily on first use and cached in process memory. Batches are encoded by a small pool of worker threads (`resolve_embed_workers`).
 
-`ATHENA_EMBEDDING_BACKEND=onnx` runs the same model on ONNX Runtime instead of PyTorch (`OnnxEncoder`); it gives the same vectors and falls back to torch if the ONNX files are missing.
+`ATHENA_EMBEDDING_BACKEND=onnx` runs the same model on ONNX Runtime instead of PyTorch (`OnnxEncoder`); it gives the same vectors and falls back to torch if `onnxruntime` or the ONNX files are missing. It is opt-in and not installed by default.
 
 Chunk vectors go through an in-process LRU keyed by a digest of the model name and chunk text (`ATHENA_INGEST_CHUNK_CACHE_SIZE`), and identical chunks in one document are encoded once.
 
@@ -92,6 +92,8 @@ If the model is unavailable, the chunk is still indexed but `embedding=NULL` —
 4. Drop candidates whose cosine similarity to an already-chosen keyword is above `min_sim`.
 
 Candidate phrases repeat heavily across chunks, so their vectors are deduplicated per call and kept in an LRU shared across chunks and documents (`ATHENA_INGEST_PHRASE_CACHE_SIZE`). On a typical PDF this cuts phrase encodes from tens of thousands to a few hundred.
+
+Large phrase lists are split into length-sorted slices and encoded on several threads at once, since each encode is limited to `cpu // workers` threads once the embed workers are running.
 
 This produces a small set of high-signal keywords that we store as a `TEXT[]` column on the chunk. The keyword list is what the LLM receives in the `search_documents` tool's tool-call arguments.
 
