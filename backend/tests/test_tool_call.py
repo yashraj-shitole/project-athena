@@ -64,8 +64,9 @@ def test_coerce_arguments_json_string():
 def test_coerce_arguments_garbage_string():
     from app.services.orchestrator.tool_call import coerce_arguments
 
-    out = coerce_arguments("not json")
-    assert out and "_raw" in out
+    # Malformed JSON is rejected rather than passed through as {"_raw": ...}
+    # (docs/bugfix/orchestrator-logic.md, coerce-arguments-raw-fallback).
+    assert coerce_arguments("not json") is None
 
 
 def test_fallback_keywords_deterministic():

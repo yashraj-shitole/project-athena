@@ -46,7 +46,8 @@ pandas==3.0.5                  # CSV / XLSX row processing
 chardet==7.4.3                 # CSV encoding detection
 
 # --- NLP / embeddings / keyword extraction ---
-numpy==2.5.1
+# numpy 2.5+ requires Python >= 3.12; CI and the Dockerfile use 3.11.
+numpy==2.4.6
 scikit-learn==1.9.0
 sentence-transformers==5.6.1   # all-MiniLM-L6-v2 (384-dim)
 nltk==3.10.0

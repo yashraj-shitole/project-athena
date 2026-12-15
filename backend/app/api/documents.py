@@ -131,6 +131,18 @@ def _ext_of(filename: str) -> str:
     return Path(filename).suffix.lower().lstrip(".")
 
 
+def _display_name(filename: str, ext: str) -> str:
+    """Keep only the last path segment of a client-supplied filename.
+
+    The file on disk is named by document id, so this is about the name
+    we store and show: "../../etc/passwd.csv" becomes "passwd.csv".
+    """
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if base in ("", ".", ".."):
+        return f"upload.{ext}"
+    return base
+
+
 # Magic-byte signatures for the file types we accept. Used to reject
 # renamed/mismatched uploads (e.g. an .exe renamed to .pdf) at the
 # boundary instead of trusting the client-supplied extension.
@@ -221,7 +233,7 @@ async def upload_document(
     doc = Document(
         id=doc_id,
         user_id=user_id,
-        filename=file.filename or f"upload.{ext}",
+        filename=_display_name(file.filename or "", ext),
         file_type=ext,
         storage_path=str(storage_path),
         size_bytes=size,

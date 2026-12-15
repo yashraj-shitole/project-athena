@@ -12,14 +12,6 @@ import pytest
 pytestmark = [pytest.mark.perf, pytest.mark.slow]
 
 
-def pytest_addoption(parser):
-    parser.addoption(
-        "--embedding-budget",
-        action="store",
-        type=float,
-        default=5.0,
-        help="Embedding throughput budget for 100 texts in seconds (default: 5).",
-    )
 
 
 def test_embedding_encode_batched(request):

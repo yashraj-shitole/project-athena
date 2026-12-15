@@ -22,7 +22,6 @@ Why this matters:
   - `0` means auto-select `min(8, cpu_count)`.
   - Torch intra-op threads are capped to reduce oversubscription when workers run in parallel.
 - HNSW bulk-load tuning is applied transaction-locally during ingestion:
-  - `ATHENA_INGEST_HNSW_EF_INSERT = 10`
   - `ATHENA_INGEST_MAINTENANCE_WORK_MEM = 256MB`
 
 Operational note:

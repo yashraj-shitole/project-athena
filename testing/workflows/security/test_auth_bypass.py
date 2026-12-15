@@ -41,7 +41,9 @@ async def test_malformed_bearer_is_401(unauth_client):
 async def test_empty_bearer_is_401(unauth_client):
     r = await unauth_client.get(
         "/api/auth/me",
-        headers={"Authorization": "Bearer "},
+        # httpx refuses to send a header value with trailing whitespace,
+        # so send the scheme with no token at all.
+        headers={"Authorization": "Bearer"},
     )
     assert r.status_code == 401
 

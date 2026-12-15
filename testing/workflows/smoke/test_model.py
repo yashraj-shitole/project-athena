@@ -18,10 +18,14 @@ async def test_model_endpoint_exposes_built_in_when_no_default(unauth_client):
     assert data["provider"] == "ollama"
 
 
-async def test_model_endpoint_includes_connector_id_field(unauth_client):
-    """Per docs/api.md, /model should include `connector_id` (or null)
-    so the UI can show which model answered."""
+async def test_model_endpoint_connector_id_matches_provider(unauth_client):
+    """Per docs/api.md, /model carries `connector_id` only when a
+    user-default connector is registered. With the built-in Ollama
+    config there is no connector, so the field is absent."""
     r = await unauth_client.get("/model")
     assert r.status_code == 200
     data = r.json()
-    assert "connector_id" in data  # null is fine
+    if data["provider"] == "ollama":
+        assert data.get("connector_id") is None
+    else:
+        assert data.get("connector_id"), "a default connector should expose its id"

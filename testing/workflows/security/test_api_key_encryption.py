@@ -52,12 +52,11 @@ async def test_connector_list_does_not_leak_api_keys(authed_client):
 async def test_encryption_round_trip_is_not_plaintext():
     """Unit-level: encrypt a key, decrypt, assert decrypted == original
     AND encrypted != original."""
-    from app.services.connectors.crypto import get_fernet, encrypt_secret, decrypt_secret
+    # The connector crypto helpers live in app.services.providers.crypto.
+    from app.services.providers.crypto import decrypt, encrypt
 
-    f = get_fernet()
-    if f is None:
-        pytest.skip("No Fernet key configured in this env")
     secret = "sk-very-secret-key"
-    enc = encrypt_secret(secret)
+    enc = encrypt(secret)
     assert enc != secret.encode()
-    assert decrypt_secret(enc) == secret.encode()
+    assert secret.encode() not in enc
+    assert decrypt(enc) == secret
