@@ -113,14 +113,30 @@ def _max_concurrent(intervals: list[tuple[float, float, int]]) -> int:
 
 
 def _prose_body(paragraphs: int) -> str:
-    return (
-        "Athena is a personal research assistant. It indexes your "
+    # Numbered so no two chunks share text: the pipeline reuses the
+    # vector of a chunk it has already embedded, and this test counts
+    # encoder calls.
+    return "".join(
+        f"Athena is a personal research assistant, take {i}. It indexes your "
         "documents and answers questions grounded in them. The pipeline "
         "splits long text into overlapping chunks, embeds each chunk "
         "with a sentence-transformer model, and stores the vectors in "
         "Postgres via pgvector. Retrieval is hybrid: lexical (BM25 over "
-        "tsvector) plus vector (HNSW cosine), fused with reciprocal rank. "
-    ) * max(1, paragraphs)
+        f"tsvector) plus vector (HNSW cosine), fused with reciprocal rank {i}. "
+        for i in range(max(1, paragraphs))
+    )
+
+
+@pytest.fixture(autouse=True)
+def _small_batches_no_cache():
+    """Small batches so a modest doc spans several of them, and a fresh
+    chunk-vector cache so earlier tests cannot satisfy these embeds."""
+    from app.services import embedding
+
+    embedding.clear_caches()
+    with patch.object(pipeline.settings, "ingest_embed_batch_size", 4):
+        yield
+    embedding.clear_caches()
 
 
 @pytest.mark.asyncio

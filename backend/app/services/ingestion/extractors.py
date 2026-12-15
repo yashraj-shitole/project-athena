@@ -80,6 +80,37 @@ _INJECTION_RE = re.compile(
 )
 
 
+# One pass that finds *any* of the three patterns. Used to skip the
+# three substitution passes on the (overwhelmingly common) clean case.
+_ANY_INJECTION_RE = re.compile(
+    "|".join(
+        f"(?:{r.pattern})" for r in (_FENCE_RE, _INJECTION_RE)
+    )
+    + r"|(?im:^\s*(?:system|assistant|user|tool|function)\s*:)",
+    re.IGNORECASE,
+)
+
+
+def needs_sanitizing(text: str) -> bool:
+    """Cheap check: could :func:`sanitize_for_context` change ``text``?"""
+    return bool(text) and _ANY_INJECTION_RE.search(text) is not None
+
+
+def _sanitize_rows(rows: List[List[str]]) -> List[List[str]]:
+    """Sanitize a table. A row is only scrubbed cell by cell when the
+    row as a whole contains a pattern: one regex scan per row instead
+    of three substitutions per cell. A pattern inside any cell is also
+    inside the joined row (cells are joined on newlines, so a cell start
+    is a line start), so no match is missed."""
+    out: List[List[str]] = []
+    for row in rows:
+        cells = [c if isinstance(c, str) else str(c) for c in row]
+        if needs_sanitizing("\n".join(cells)):
+            cells = [sanitize_for_context(c) for c in cells]
+        out.append(cells)
+    return out
+
+
 def sanitize_for_context(text: str) -> str:
     """Strip prompt-injection patterns from extracted text.
 
@@ -145,6 +176,67 @@ def _cap_text(text: str) -> str:
 
 
 def _ext_pdf(path: Path) -> ExtractionResult:
+    """PDF text via PDFium (pypdfium2), falling back to pypdf.
+
+    PDFium is the engine inside Chrome: native code, typically 10-40x
+    faster than pypdf's pure-Python parser on text PDFs, and at least as
+    faithful on layout (reading order, ligatures, hyphenation). pypdf is
+    kept as the fallback for anything PDFium refuses to open.
+    """
+    try:
+        return _ext_pdf_pdfium(path)
+    except ImportError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("extract.pdf.pdfium_failed", path=str(path), error=str(exc))
+    return _ext_pdf_pypdf(path)
+
+
+# PDFium marks a hyphen it inserted at a line break with U+0002 (and
+# sometimes U+FFFE); drop it together with the line break so the word
+# is rejoined ("extrac-\ntion" -> "extraction").
+_PDFIUM_SOFT_HYPHEN_RE = re.compile("[\u0002\ufffe]\r?\n?")
+
+
+def _ext_pdf_pdfium(path: Path) -> ExtractionResult:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    parts: list[str] = []
+    total = 0
+    try:
+        n_pages = len(pdf)
+        for i in range(n_pages):
+            if i >= MAX_PAGES:
+                log.warning("extract.pdf.page_cap", path=str(path), cap=MAX_PAGES)
+                break
+            page = pdf[i]
+            try:
+                textpage = page.get_textpage()
+                try:
+                    page_text = textpage.get_text_range() or ""
+                finally:
+                    textpage.close()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("extract.pdf.page_failed", page=i, error=str(exc))
+                continue
+            finally:
+                page.close()
+            page_text = _PDFIUM_SOFT_HYPHEN_RE.sub("", page_text).replace("\r\n", "\n")
+            if total + len(page_text) > MAX_CHARS:
+                parts.append(page_text[: max(0, MAX_CHARS - total)])
+                log.warning("extract.pdf.char_cap", path=str(path))
+                break
+            parts.append(page_text)
+            total += len(page_text)
+    finally:
+        pdf.close()
+    return ExtractionResult(
+        mode="prose", text="\n\n".join(parts), meta={"pages": len(parts), "engine": "pdfium"}
+    )
+
+
+def _ext_pdf_pypdf(path: Path) -> ExtractionResult:
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
@@ -166,10 +258,156 @@ def _ext_pdf(path: Path) -> ExtractionResult:
             break
         parts.append(page_text)
         total += len(page_text)
-    return ExtractionResult(mode="prose", text="\n\n".join(parts), meta={"pages": len(parts)})
+    return ExtractionResult(
+        mode="prose", text="\n\n".join(parts), meta={"pages": len(parts), "engine": "pypdf"}
+    )
 
 
 def _ext_docx(path: Path) -> ExtractionResult:
+    """DOCX text, streamed straight from ``word/document.xml``.
+
+    One lxml ``iterparse`` pass over the body, in document order,
+    clearing each element once read, so memory stays flat on big files
+    and the parse runs several times faster than building python-docx's
+    object tree. Unlike the old ``doc.paragraphs`` walk it also keeps
+    table contents (one line per row, cells joined with `` | ``), text
+    in tracked insertions, content controls and text boxes, which
+    python-docx silently skipped. python-docx stays as the fallback.
+    """
+    try:
+        return _ext_docx_stream(path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("extract.docx.stream_failed", path=str(path), error=str(exc))
+    return _ext_docx_python_docx(path)
+
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+# Compressed DOCX bodies are small; anything inflating past this is a
+# zip bomb, not a document.
+MAX_DOCX_XML_BYTES = 256 * 1024 * 1024
+
+
+class _CappedReader:
+    """File wrapper that refuses to read past ``limit`` bytes."""
+
+    def __init__(self, fh, limit: int) -> None:
+        self._fh = fh
+        self._left = limit
+
+    def read(self, n: int = -1) -> bytes:
+        data = self._fh.read(n if n is not None and n >= 0 else 1 << 20)
+        self._left -= len(data)
+        if self._left < 0:
+            raise ValueError("DOCX body is too large to extract safely.")
+        return data
+
+
+def _ext_docx_stream(path: Path) -> ExtractionResult:
+    import zipfile
+
+    from lxml import etree
+
+    parts: list[str] = []
+    total = 0
+    # Stack of open table cells: each is the list of paragraph texts
+    # in that cell. Rows and tables nest, so track them as stacks too.
+    rows: list[list[str]] = []
+    cells: list[list[str]] = []
+    fallback_depth = 0
+
+    def emit(line: str) -> bool:
+        nonlocal total
+        if total >= MAX_CHARS:
+            return False
+        parts.append(line)
+        total += len(line)
+        return True
+
+    with zipfile.ZipFile(path) as zf:
+        with zf.open("word/document.xml") as raw:
+            events = etree.iterparse(
+                _CappedReader(raw, MAX_DOCX_XML_BYTES),
+                events=("start", "end"),
+                resolve_entities=False,
+                no_network=True,
+                huge_tree=False,
+                remove_comments=True,
+                remove_pis=True,
+            )
+            for event, el in events:
+                tag = el.tag
+                if tag == _MC_FALLBACK:
+                    # Legacy (VML) duplicate of a text box we read from
+                    # the modern branch; skip it.
+                    fallback_depth += 1 if event == "start" else -1
+                    if event == "end":
+                        el.clear()
+                    continue
+                if event == "start":
+                    if tag == _W + "tr":
+                        rows.append([])
+                    elif tag == _W + "tc":
+                        cells.append([])
+                    continue
+                # --- end events
+                if tag == _W + "p":
+                    if fallback_depth:
+                        el.clear()
+                        continue
+                    text = _docx_paragraph_text(el)
+                    # A text box's paragraphs are nested inside a run of
+                    # the outer paragraph: clear this one now so the
+                    # outer paragraph does not read its text again.
+                    el.clear()
+                    if not text:
+                        continue
+                    if cells:
+                        cells[-1].append(text)
+                    elif not emit(text):
+                        log.warning("extract.docx.char_cap", path=str(path))
+                        break
+                elif tag == _W + "tc" and cells:
+                    cell = " ".join(cells.pop())
+                    if rows:
+                        rows[-1].append(cell)
+                    elif cell:
+                        emit(cell)
+                elif tag == _W + "tr" and rows:
+                    line = " | ".join(c for c in rows.pop() if c)
+                    if not line:
+                        continue
+                    if cells:
+                        # Nested table: the row belongs to the outer cell.
+                        cells[-1].append(line)
+                    elif not emit(line):
+                        log.warning("extract.docx.char_cap", path=str(path))
+                        break
+                elif tag == _W + "tbl":
+                    el.clear()
+    return ExtractionResult(mode="prose", text="\n\n".join(parts), meta={"engine": "stream"})
+
+
+def _docx_paragraph_text(p) -> str:
+    """Visible text of one ``w:p``: runs, tabs and breaks, in order.
+    Deleted text (``w:delText``) and field codes (``w:instrText``) are
+    different tags and are skipped by construction."""
+    out: list[str] = []
+    for node in p.iter(_W + "t", _W + "tab", _W + "br", _W + "cr", _W + "noBreakHyphen"):
+        tag = node.tag
+        if tag == _W + "t":
+            if node.text:
+                out.append(node.text)
+        elif tag == _W + "tab":
+            out.append("\t")
+        elif tag in (_W + "br", _W + "cr"):
+            out.append("\n")
+        elif tag == _W + "noBreakHyphen":
+            out.append("-")
+    return "".join(out)
+
+
+def _ext_docx_python_docx(path: Path) -> ExtractionResult:
     from docx import Document as DocxDocument
 
     doc = DocxDocument(str(path))
@@ -183,10 +421,78 @@ def _ext_docx(path: Path) -> ExtractionResult:
             break
         parts.append(p.text)
         total += len(p.text)
-    return ExtractionResult(mode="prose", text="\n\n".join(parts))
+    return ExtractionResult(mode="prose", text="\n\n".join(parts), meta={"engine": "python-docx"})
 
 
 def _ext_xlsx(path: Path) -> ExtractionResult:
+    """XLSX via calamine (Rust), falling back to openpyxl.
+
+    python-calamine reads cached cell values 5-10x faster than
+    openpyxl's read-only mode. Values are rendered the way the openpyxl
+    path rendered them, so chunks and keywords do not change when the
+    engine does.
+    """
+    try:
+        return _ext_xlsx_calamine(path)
+    except ImportError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("extract.xlsx.calamine_failed", path=str(path), error=str(exc))
+    return _ext_xlsx_openpyxl(path)
+
+
+def _xlsx_cell_str(value) -> str:
+    """Render a calamine cell value like openpyxl's ``str(value)``."""
+    import datetime as _dt
+
+    if value is None or value == "":
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        # Calamine reports every number as a float; openpyxl kept
+        # whole numbers as ints ("3", not "3.0").
+        if value.is_integer() and abs(value) < 1e16:
+            return str(int(value))
+        return str(value)
+    if isinstance(value, _dt.datetime):
+        return str(value)
+    if isinstance(value, _dt.date):
+        # openpyxl surfaces date-formatted cells as midnight datetimes.
+        return str(_dt.datetime(value.year, value.month, value.day))
+    return str(value)
+
+
+def _ext_xlsx_calamine(path: Path) -> ExtractionResult:
+    from python_calamine import CalamineWorkbook
+
+    wb = CalamineWorkbook.from_path(str(path))
+    tables: list[Tuple[str, List[List[str]]]] = []
+    total_rows = 0
+    try:
+        for name in wb.sheet_names:
+            sheet = wb.get_sheet_by_name(name)
+            rows: list[list[str]] = []
+            for row in sheet.iter_rows():
+                if total_rows >= MAX_ROWS:
+                    log.warning("extract.xlsx.row_cap", sheet=name, cap=MAX_ROWS)
+                    break
+                rows.append([_xlsx_cell_str(c) for c in row])
+                total_rows += 1
+            if rows:
+                tables.append((name, rows))
+            if total_rows >= MAX_ROWS:
+                break
+    finally:
+        close = getattr(wb, "close", None)
+        if close:
+            close()
+    return ExtractionResult(
+        mode="tabular", tables=tables, meta={"sheets": len(tables), "engine": "calamine"}
+    )
+
+
+def _ext_xlsx_openpyxl(path: Path) -> ExtractionResult:
     from openpyxl import load_workbook
 
     wb = load_workbook(filename=str(path), read_only=True, data_only=True)
@@ -204,7 +510,9 @@ def _ext_xlsx(path: Path) -> ExtractionResult:
             tables.append((ws.title, rows))
         if total_rows >= MAX_ROWS:
             break
-    return ExtractionResult(mode="tabular", tables=tables, meta={"sheets": len(tables)})
+    return ExtractionResult(
+        mode="tabular", tables=tables, meta={"sheets": len(tables), "engine": "openpyxl"}
+    )
 
 
 def _ext_csv(path: Path) -> ExtractionResult:
@@ -308,19 +616,14 @@ def extract(path: Path) -> ExtractionResult:
     result = fn(path)
     # C-3: sanitize the prose path. This is the common case for
     # PDF/DOCX/TXT/HTML; tabular extractors sanitize per-cell below.
-    if result.text:
+    if result.text and needs_sanitizing(result.text):
         result.text = sanitize_for_context(result.text)
     # C-3: sanitize every cell in the tabular path. We mutate
     # the row in place; the chunker reads from the same objects.
     if result.tables:
-        sanitized_tables: list[Tuple[str, List[List[str]]]] = []
-        for sheet_name, rows in result.tables:
-            sanitized_rows = [
-                [sanitize_for_context(str(cell)) for cell in row]
-                for row in rows
-            ]
-            sanitized_tables.append((sheet_name, sanitized_rows))
-        result.tables = sanitized_tables
+        result.tables = [
+            (sheet_name, _sanitize_rows(rows)) for sheet_name, rows in result.tables
+        ]
     log.info(
         "extract.done",
         path=str(path),

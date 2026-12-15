@@ -55,6 +55,34 @@ def split_sentences(text: str) -> List[str]:
     return [s.strip() for s in _SENTENCE_END_RE.split(text) if s.strip()]
 
 
+def sentence_spans(text: str) -> List[tuple[int, int]]:
+    """Character spans of the sentences ``split_sentences`` would return.
+
+    Same boundaries (a ``.``, ``!`` or ``?`` followed by whitespace),
+    but as ``(start, end)`` offsets into ``text`` so callers can map a
+    chunk back to its exact position without searching for it.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for m in _SENTENCE_END_RE.finditer(text):
+        a, b = pos, m.start()
+        while a < b and text[a].isspace():
+            a += 1
+        while b > a and text[b - 1].isspace():
+            b -= 1
+        if b > a:
+            spans.append((a, b))
+        pos = m.end()
+    a, b = pos, len(text)
+    while a < b and text[a].isspace():
+        a += 1
+    while b > a and text[b - 1].isspace():
+        b -= 1
+    if b > a:
+        spans.append((a, b))
+    return spans
+
+
 def chunk_tokens_iter(text: str, target: int, overlap: int) -> Iterable[str]:
     """Yield ~target-token chunks with ~overlap-token overlap on token ids.
 

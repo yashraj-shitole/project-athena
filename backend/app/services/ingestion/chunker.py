@@ -27,7 +27,7 @@ from typing import Iterator, List, Optional, Tuple
 
 from app.core.config import settings
 from app.services.ingestion.extractors import ExtractionResult
-from app.services.text import clean_text, count_tokens, split_sentences
+from app.services.text import _ENCODER, clean_text, count_tokens, sentence_spans
 
 
 @dataclass
@@ -40,25 +40,75 @@ class Chunk:
     meta: dict = field(default_factory=dict)
 
 
-def _pack_sentences(sentences: List[str], target: int, overlap: int) -> List[List[str]]:
-    """Greedy pack sentences into buckets, each near `target` tokens.
+def _split_oversize(sentence: str, n_tokens: int, target: int) -> List[Tuple[str, int]]:
+    """Split one sentence that alone exceeds ``target`` tokens.
 
-    `overlap` is realized at the chunk level (the last N sentences of the
-    previous chunk are prepended to the next).
+    Text without sentence punctuation (a PDF table, a code listing, a
+    run of bullet points) arrives as one huge "sentence". Kept whole it
+    becomes a chunk far past the encoder's window, and everything after
+    the first ~256 tokens is never embedded. Cut it into ``target``-token
+    windows on token boundaries instead.
     """
-    if not sentences:
+    if n_tokens <= target:
+        return [(sentence, n_tokens)]
+    ids = _ENCODER.encode(sentence, disallowed_special=())
+    out: list[tuple[str, int]] = []
+    for start in range(0, len(ids), target):
+        piece = _ENCODER.decode(ids[start : start + target]).strip()
+        if piece:
+            out.append((piece, min(target, len(ids) - start)))
+    return out
+
+
+def _pack_sentences(
+    sentences: List[str], target: int, overlap: int
+) -> List[List[str]]:
+    """Greedy pack sentences into buckets of at most ~``target`` tokens.
+
+    ``overlap`` is a token budget: each new bucket starts with the
+    trailing sentences of the previous one whose combined size fits in
+    ``overlap`` tokens (``CHUNK_OVERLAP_TOKENS``, documented as tokens).
+
+    Every sentence is token-counted exactly once. The previous version
+    treated ``overlap`` as a *sentence* count, so with the default of 50
+    each bucket carried up to 50 earlier sentences forward: chunks grew
+    to ~3x the target, the text was repeated ~40x across chunks, and
+    most of each chunk sat past the encoder's window.
+    """
+    return [[s for s, _ in b] for b in _pack_counted(
+        [(s, max(1, count_tokens(s))) for s in sentences], target, overlap
+    )]
+
+
+def _pack_counted(
+    items: List[Tuple[str, int]], target: int, overlap: int
+) -> List[List[Tuple[str, int]]]:
+    if not items:
         return []
-    buckets: list[list[str]] = []
-    cur: list[str] = []
+    buckets: list[list[tuple[str, int]]] = []
+    cur: list[tuple[str, int]] = []
     cur_tokens = 0
-    for sent in sentences:
-        s_tokens = max(1, count_tokens(sent))
+    for item in items:
+        s_tokens = item[1]
         if cur and cur_tokens + s_tokens > target:
             buckets.append(cur)
-            tail = cur[-overlap:] if overlap > 0 else []
-            cur = list(tail)
-            cur_tokens = sum(count_tokens(x) for x in cur)
-        cur.append(sent)
+            tail: list[tuple[str, int]] = []
+            tail_tokens = 0
+            if overlap > 0:
+                for prev in reversed(cur):
+                    if tail_tokens + prev[1] > overlap:
+                        break
+                    tail.insert(0, prev)
+                    tail_tokens += prev[1]
+                # Never let the carried tail plus the new sentence
+                # overflow the target on its own.
+                while tail and tail_tokens + s_tokens > target:
+                    tail_tokens -= tail.pop(0)[1]
+            cur = tail
+            cur_tokens = tail_tokens
+        # Keep the caller's tuple itself (not a copy): callers map a
+        # bucket back to its source offsets by object identity.
+        cur.append(item)
         cur_tokens += s_tokens
     if cur:
         buckets.append(cur)
@@ -68,45 +118,51 @@ def _pack_sentences(sentences: List[str], target: int, overlap: int) -> List[Lis
 def iter_prose_chunks(text: str) -> Iterator[Chunk]:
     """Sentence-aware prose chunker, streaming.
 
-    The same algorithm as the old `chunk_prose`, but each chunk is
-    yielded as it is produced. The char-offset cursor lives in a
-    closure and is advanced as chunks are consumed — callers that
-    hold onto earlier chunks (e.g. the pipeline accumulating a batch
-    of N chunks before embedding) are fine, because the cursor only
-    matters for the *next* chunk's start position.
+    Sentences are located once with their character offsets, so each
+    chunk's ``char_start``/``char_end`` point at the exact span in the
+    cleaned text (the old ``find()`` walk lost the start of overlapped
+    chunks). A sentence longer than the target is split on token
+    boundaries so no text falls outside the encoder's window.
     """
     cleaned = clean_text(text)
     if not cleaned:
         return
-    sentences = split_sentences(cleaned)
-    if not sentences:
-        # Whole cleaned text is a single sentence (or no boundary found).
-        # Match the old behaviour: emit one chunk containing the cleaned
-        # text in full, with no char offsets.
+    spans = sentence_spans(cleaned)
+    if not spans:
         yield Chunk(content=cleaned)
         return
     target = settings.CHUNK_TARGET_TOKENS
     overlap = settings.CHUNK_OVERLAP_TOKENS
-    buckets = _pack_sentences(sentences, target=target, overlap=overlap)
 
-    cursor = 0
-    for idx, bucket in enumerate(buckets):
-        body = " ".join(bucket)
-        start = cleaned.find(bucket[0], cursor) if bucket else cursor
-        if start < 0:
-            start = cursor
-        end = start + len(body) if start >= 0 else cursor + len(body)
-        cursor = max(end, cursor)
+    # Each sentence is token-counted exactly once (the old packer
+    # re-counted the carried-over tail on every bucket).
+    sentences = [cleaned[a:b] for a, b in spans]
+    encode = _ENCODER.encode_ordinary
+    counts = [max(1, len(encode(s))) for s in sentences]
+
+    items: list[tuple[str, int]] = []
+    starts: list[int | None] = []
+    for (a, _b), sent, n in zip(spans, sentences, counts):
+        pieces = _split_oversize(sent, n, target)
+        items.extend(pieces)
+        # Exact offsets only for whole sentences; split pieces are
+        # re-decoded and may not match the source byte for byte.
+        starts.extend([a] if len(pieces) == 1 else [None] * len(pieces))
+    start_of = {id(it): st for it, st in zip(items, starts)}
+
+    for idx, bucket in enumerate(_pack_counted(items, target, overlap)):
+        body = " ".join(s for s, _ in bucket)
+        start = start_of.get(id(bucket[0]))
         yield Chunk(
             content=body,
             char_start=start,
-            char_end=end,
+            char_end=start + len(body) if start is not None else None,
             meta={"index": idx},
         )
 
 
 def _row_tokens(row: List[str]) -> int:
-    return max(1, count_tokens("\t".join(row)))
+    return max(1, len(_ENCODER.encode_ordinary("\t".join(row))))
 
 
 def iter_tabular_chunks(tables: List[Tuple[str, List[List[str]]]]) -> Iterator[Chunk]:
@@ -118,8 +174,10 @@ def iter_tabular_chunks(tables: List[Tuple[str, List[List[str]]]]) -> Iterator[C
         header, *body = rows
         if not header:
             continue
+        header_line = "\t".join(header)
+        header_tokens = _row_tokens(header)
         cur: list[list[str]] = []
-        cur_tokens = _row_tokens(header)
+        cur_tokens = header_tokens
         # `chunk_index` is the position of this chunk within the
         # whole document, not just within the sheet — but we can't
         # know that without a single counter, which only the caller
@@ -128,20 +186,18 @@ def iter_tabular_chunks(tables: List[Tuple[str, List[List[str]]]]) -> Iterator[C
         for ridx, row in enumerate(body):
             r_tokens = _row_tokens(row)
             if cur and cur_tokens + r_tokens > target:
-                content_lines = ["\t".join(header)] + ["\t".join(r) for r in cur]
                 yield Chunk(
-                    content="\n".join(content_lines),
+                    content="\n".join([header_line] + ["\t".join(r) for r in cur]),
                     row_range=(ridx - len(cur), ridx - 1),
                     meta={"sheet": sheet},
                 )
                 cur = []
-                cur_tokens = _row_tokens(header)
+                cur_tokens = header_tokens
             cur.append(row)
             cur_tokens += r_tokens
         if cur:
-            content_lines = ["\t".join(header)] + ["\t".join(r) for r in cur]
             yield Chunk(
-                content="\n".join(content_lines),
+                content="\n".join([header_line] + ["\t".join(r) for r in cur]),
                 row_range=(len(body) - len(cur), len(body) - 1),
                 meta={"sheet": sheet},
             )
