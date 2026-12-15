@@ -36,8 +36,12 @@ A `.env` file at the backend root is also picked up.
 | `ATHENA_UPLOAD_ALLOWED_TYPES` | `["csv","xlsx","pdf","doc","docx"]` | Whitelist. |
 | **Ingestion** |||
 | `ATHENA_CHUNK_SIZE_TOKENS` | `300` | Target chunk size. |
-| `ATHENA_CHUNK_OVERLAP_TOKENS` | `50` | Overlap between adjacent chunks. |
+| `ATHENA_CHUNK_OVERLAP_TOKENS` | `50` | Overlap between adjacent chunks, in tokens: each chunk starts with the trailing sentences of the previous one that fit in this many tokens. |
 | `ATHENA_EMBEDDING_MODEL_NAME` | `"sentence-transformers/all-MiniLM-L6-v2"` | 384-dim. |
+| `ATHENA_EMBEDDING_BACKEND` | `"torch"` | `"torch"` runs the model on PyTorch. `"onnx"` runs the model's ONNX export on ONNX Runtime (same vectors). Needs `pip install onnxruntime` and the export available offline; falls back to torch otherwise. Opt-in: measure first, it was not faster than torch on the benchmark machine. |
+| `ATHENA_EMBEDDING_ONNX_FILE` | `"onnx/model.onnx"` | Path of the ONNX file inside the model repo or folder, used when the backend is `onnx`. |
+| `ATHENA_INGEST_PHRASE_CACHE_SIZE` | `50000` | In-process LRU of keyword-candidate phrase vectors shared across chunks and documents. `0` turns the cache off (duplicates within one call are still encoded once). |
+| `ATHENA_INGEST_CHUNK_CACHE_SIZE` | `20000` | In-process LRU of chunk vectors keyed by a digest of model name + chunk text, so re-uploads and repeated boilerplate skip the encoder. `0` turns it off. |
 | `ATHENA_EMBEDDING_DIM` | `384` | Must match the model. |
 | `ATHENA_KEYWORD_TOP_N` | `8` | Top-N keywords to attach per chunk. |
 | `ATHENA_KEYWORD_MIN_SIM` | `0.15` | Cosine threshold for the keyword on-topic filter. |

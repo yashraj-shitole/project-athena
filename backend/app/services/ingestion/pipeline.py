@@ -19,10 +19,9 @@ Lifecycle events emitted, in order:
   - "processing"  payload={document_id}              pipeline started
   - "extracted"   payload={document_id, page_count}  text is in hand
   - "chunked"     payload={document_id, chunk_count} chunks are ready
-                  (the count comes from a fast count pass over
-                  the chunker; for the UI's progress bar the
-                  per-batch "embedding" event below is what
-                  drives the visual.)
+                  (chunking runs once, off the event loop; for the
+                  UI's progress bar the per-batch "embedding" event
+                  below is what drives the visual.)
   - "embedding"   payload={document_id, current, total, percent}
                                                       mid-batch
   - "embedded"    payload={document_id, embedded_count, total}
@@ -37,8 +36,8 @@ events so the API closure can persist it without re-deriving it.
 
 Streaming design
 ----------------
-The chunker is a generator; the pipeline drives it in fixed-size
-batches. Embedding is the dominant cost (~99% of wall-clock on large
+Chunks are produced in one pass (in a worker thread) and fed to
+the embedder in fixed-size batches. Embedding is the dominant cost (~99% of wall-clock on large
 docs), and the MiniLM encoder releases the GIL during the torch
 matmul, so we fan `ingest_embed_workers` batch forward-passes across
 worker threads (sliding window of in-flight embed tasks). For each
@@ -47,10 +46,13 @@ batch, in order, we then:
   1. Await that batch's embedding (it has been running in a thread
      since it entered the window, possibly already done).
   2. Collect every chunk's candidate keyword phrases.
-  3. Encode *all* candidates in a single `encode()` call (off the
-     event loop). This collapses N forward passes into 1 — a 5–10×
-     win on the "indexing" stage, which used to dominate CSV
-     ingestion.
+  3. Encode the batch's candidates in one call (off the event
+     loop) through `encode_with_cache`: duplicate phrases are
+     encoded once and vectors are reused from an LRU shared across
+     chunks and documents. Phrases repeat heavily, so this usually
+     turns tens of thousands of encodes into a few hundred. Chunk
+     vectors go through the same kind of cache, keyed by a digest
+     of the chunk text.
   4. Slice the resulting matrix back per-chunk and run
      `select_keywords` (pure CPU).
   5. `copy_chunks` (asyncpg text COPY on Postgres; ORM fallback
@@ -62,8 +64,8 @@ cost and not safe to run concurrently on the single shared DB
 connection. The next batch's embed is scheduled before step 2 so its
 matmul overlaps with this batch's keyword-encode + COPY.
 
-Peak memory is bounded by ``workers × batch_size × text`` — not the
-full document.
+Peak memory is the chunk list (text only; a few MB even for a large
+document) plus ``workers × batch_size`` vectors in flight.
 """
 from __future__ import annotations
 
@@ -83,8 +85,12 @@ from app.core.logging import get_logger
 from app.models.document import Document
 from app.services.embedding import (
     _encode_one_batch,
-    encode,
+    chunk_cache,
+    encode_phrases,
+    encode_with_cache,
+    phrase_cache,
     resolve_embed_workers,
+    text_digest,
     tune_torch_threads_for_workers,
 )
 from app.services.ingestion.extractors import extract as extract_text
@@ -104,6 +110,19 @@ async def _noop_status(_status: str, _payload: dict) -> None:
 
 
 _DEFAULT_EMBED_BATCH = 32
+
+
+def _embed_chunk_texts(texts: list[str]):
+    """Embed one batch of chunk texts, reusing vectors for any chunk
+    text already seen (a re-upload, a retry, boilerplate repeated
+    across documents). Runs in a worker thread. ``_encode_one_batch``
+    is looked up at call time so tests can stub it."""
+    return encode_with_cache(
+        texts,
+        cache=chunk_cache,
+        keys=[text_digest(t) for t in texts],
+        encoder=lambda batch, normalize: _encode_one_batch(batch, normalize),
+    )
 
 
 async def ingest_document(
@@ -173,15 +192,12 @@ async def ingest_document(
             page_count=page_count,
         )
 
-        # 2. Chunk — get the full count up-front so the per-batch
-        # progress event has a real `total`. We use a fast count
-        # pass that throws away the chunks after counting; the
-        # generator is then re-entered for the actual streaming
-        # embed loop. The count pass is cheap (regex + token
-        # counting) and bounded by document size; for a 25MB doc
-        # it adds <100ms over the streaming loop's total cost.
-        chunk_iter = chunker.iter_chunks(result)
-        chunk_count = sum(1 for _ in chunk_iter)
+        # 2. Chunk — one pass, kept as a list. The chunks are small
+        # next to the extracted text they come from (which is already
+        # in memory), and a single pass halves the chunking cost: the
+        # old flow ran the chunker twice, once just to count.
+        all_chunks = await asyncio.to_thread(chunker.chunk, result)
+        chunk_count = len(all_chunks)
         _t_chunk = time.monotonic()
         if chunk_count == 0:
             raise ValueError("No extractable text found in document")
@@ -201,10 +217,8 @@ async def ingest_document(
         )
 
         # 3 + 4 + 5. Stream: embed + keywords (batched) + insert (COPY).
-        # We re-enter the chunker — the count pass exhausted the
-        # generator. `iter_chunks` is a pure function; calling it
-        # again is O(n) but cheap.
-        chunk_iter = chunker.iter_chunks(result)
+        chunk_iter = iter(all_chunks)
+        del result  # the extracted text is no longer needed
         # `indexing` is the keyword-encoding + COPY stage. We
         # start it conceptually now (the API's stage_progress
         # only ticks per-batch during the embed+index loop).
@@ -250,9 +264,7 @@ async def ingest_document(
             batch_chunks: list,
         ) -> tuple[list, list[str], "asyncio.Task"]:
             texts = [c.content for c in batch_chunks]
-            task = asyncio.create_task(
-                asyncio.to_thread(_encode_one_batch, texts, True)
-            )
+            task = asyncio.create_task(asyncio.to_thread(_embed_chunk_texts, texts))
             return batch_chunks, texts, task
 
         chunk_seq = iter(chunk_iter)
@@ -353,8 +365,14 @@ async def ingest_document(
                 flat_phrases.extend(phrases)
                 boundaries.append(len(flat_phrases))
             if flat_phrases:
+                # The same phrases recur across chunks (and across
+                # documents): encode each distinct phrase once and
+                # reuse cached vectors for the rest.
                 cand_vecs = await asyncio.to_thread(
-                    encode, flat_phrases, True
+                    encode_with_cache,
+                    flat_phrases,
+                    cache=phrase_cache,
+                    encoder=encode_phrases,
                 )
             else:
                 cand_vecs = None

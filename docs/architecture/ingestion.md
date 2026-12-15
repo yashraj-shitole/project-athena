@@ -42,9 +42,9 @@ async def ingest_document(session, *, document, file_path) -> int:
 
 | Extension | Function | Output |
 |---|---|---|
-| `.pdf`  | `_ext_pdf`  | `mode="prose"`, joined page text |
-| `.docx` | `_ext_docx` | `mode="prose"`, joined paragraph text |
-| `.xlsx` | `_ext_xlsx` | `mode="tabular"`, list of `(sheet_name, rows)` |
+| `.pdf`  | `_ext_pdf`  | `mode="prose"`, joined page text (PDFium via `pypdfium2`; falls back to `pypdf`) |
+| `.docx` | `_ext_docx` | `mode="prose"`, paragraphs and table rows (`cell | cell`) in document order, streamed with `lxml.iterparse`; falls back to `python-docx` |
+| `.xlsx` | `_ext_xlsx` | `mode="tabular"`, list of `(sheet_name, rows)` (calamine via `python-calamine`; falls back to `openpyxl`) |
 | `.csv`  | `_ext_csv`  | `mode="tabular"`, single `(filename, rows)` |
 | `.txt`, `.md` | `_ext_text` | `mode="prose"`, raw file |
 | `.html`, `.htm` | `_ext_html` | `mode="prose"`, stripped of `<script>`/`<style>` |
@@ -60,19 +60,25 @@ The pipeline branches on `mode`. For tabular data each row becomes a chunk with 
 
 ## Step 3 — Chunk
 
-`chunk()` (`app/services/ingestion/chunker.py`) is a token-aware recursive splitter. It:
+`chunk()` (`app/services/ingestion/chunker.py`) is a sentence-aware packer. It:
 
-1. Tries to fit the whole document in one chunk.
-2. If too large, splits on paragraph boundaries (`\n\n`).
-3. If still too large, splits on sentence boundaries (`. ` / `? ` / `! `).
-4. If still too large, splits on word boundaries.
-5. Maintains a `overlap_tokens`-sized overlap between adjacent chunks for context continuity.
+1. Finds sentence boundaries once, with their character offsets (`sentence_spans`).
+2. Counts each sentence's tokens once.
+3. Splits any single sentence longer than the target into target-sized token windows, so no text falls outside the encoder's window.
+4. Packs sentences greedily into chunks of at most `CHUNK_TARGET_TOKENS`.
+5. Starts each new chunk with the trailing sentences of the previous one that fit in `CHUNK_OVERLAP_TOKENS` tokens.
+
+Each chunk's `char_start`/`char_end` point at its exact span in the cleaned text. Tabular input is grouped into header + N rows per chunk instead.
 
 `CHUNK_TARGET_TOKENS=300`, `CHUNK_OVERLAP_TOKENS=50` are the defaults. 300 tokens ≈ 1,200 characters, which works well for a 1.5B model with a 3,000-token budget — we can fit ~4 chunks comfortably with the system prompt and tool defs.
 
 ## Step 4 — Embed
 
-Each chunk is encoded with `all-MiniLM-L6-v2` (384-dim, L2-normalised). The embedding model is loaded lazily on first use and cached in process memory.
+Each chunk is encoded with `all-MiniLM-L6-v2` (384-dim, L2-normalised). The embedding model is loaded lazily on first use and cached in process memory. Batches are encoded by a small pool of worker threads (`resolve_embed_workers`).
+
+`ATHENA_EMBEDDING_BACKEND=onnx` runs the same model on ONNX Runtime instead of PyTorch (`OnnxEncoder`); it gives the same vectors and falls back to torch if `onnxruntime` or the ONNX files are missing. It is opt-in and not installed by default.
+
+Chunk vectors go through an in-process LRU keyed by a digest of the model name and chunk text (`ATHENA_INGEST_CHUNK_CACHE_SIZE`), and identical chunks in one document are encoded once.
 
 If the model is unavailable, the chunk is still indexed but `embedding=NULL` — lexical search still works, vector search will simply not find it.
 
@@ -84,6 +90,10 @@ If the model is unavailable, the chunk is still indexed but `embedding=NULL` —
 2. Sort candidates by TF-IDF descending.
 3. Use Maximal Marginal Relevance (MMR) to pick the top-N diverse keywords.
 4. Drop candidates whose cosine similarity to an already-chosen keyword is above `min_sim`.
+
+Candidate phrases repeat heavily across chunks, so their vectors are deduplicated per call and kept in an LRU shared across chunks and documents (`ATHENA_INGEST_PHRASE_CACHE_SIZE`). On a typical PDF this cuts phrase encodes from tens of thousands to a few hundred.
+
+Large phrase lists are split into length-sorted slices and encoded on several threads at once, since each encode is limited to `cpu // workers` threads once the embed workers are running.
 
 This produces a small set of high-signal keywords that we store as a `TEXT[]` column on the chunk. The keyword list is what the LLM receives in the `search_documents` tool's tool-call arguments.
 

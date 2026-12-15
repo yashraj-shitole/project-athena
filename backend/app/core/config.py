@@ -127,6 +127,17 @@ class Settings(BaseSettings):
     embedding_dim: int = 384
     keyword_top_n: int = 8
     embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Inference engine for the embedding model. "torch" (default) runs
+    # sentence-transformers on PyTorch. "onnx" runs the model's ONNX
+    # export on ONNX Runtime with the same vectors (fp32); it needs
+    # `pip install onnxruntime` and the export downloaded, and falls
+    # back to torch if either is missing. Measure before switching: on
+    # the benchmark machine it was not faster than torch for chunks.
+    # `embedding_onnx_file` picks the export inside the model repo
+    # (e.g. "onnx/model_qint8_avx512.onnx" for an int8 build, which
+    # changes the vectors slightly).
+    embedding_backend: str = "torch"
+    embedding_onnx_file: str = "onnx/model.onnx"
     keyword_min_sim: float = 0.15  # cosine threshold for keyword on-topic filter
     # Size of the per-batch embed + keyword-encoder + COPY window.
     # 64 chunks × ~300 tokens ≈ 19k tokens per encoder forward pass —
@@ -148,6 +159,15 @@ class Settings(BaseSettings):
     # to cpu//workers so workers×threads ≈ cpu_count (no
     # oversubscription). Set to 1 to preserve the old sequential path.
     ingest_embed_workers: int = 0
+    # In-process LRU caches of embedding vectors (0 disables either).
+    # Keyword extraction encodes every unigram/bigram of every chunk,
+    # and the same phrases recur across chunks and documents, so a
+    # phrase cache turns most of that work into dictionary lookups.
+    # Each entry is one 384-float vector (~1.6 KB): 50k phrases ~ 80 MB.
+    ingest_phrase_cache_size: int = 50_000
+    # Chunk vectors keyed by a hash of the chunk text, so re-uploading
+    # or retrying an unchanged document skips the encoder. 20k ~ 32 MB.
+    ingest_chunk_cache_size: int = 20_000
     # HNSW bulk-load tuning for the ingestion transaction. Set
     # transaction-local (SET LOCAL) before the per-batch COPY loop so
     # HNSW index maintenance — the dominant per-row DB cost on chunk
@@ -402,6 +422,10 @@ class Settings(BaseSettings):
         return self.embedding_model_name
 
     @property
+    def EMBED_BACKEND(self) -> str:
+        return (self.embedding_backend or "torch").strip().lower()
+
+    @property
     def OLLAMA_BASE_URL(self) -> str:
         return self.ollama_url
 
@@ -464,6 +488,14 @@ class Settings(BaseSettings):
     @property
     def INGEST_EMBED_WORKERS(self) -> int:
         return self.ingest_embed_workers
+
+    @property
+    def INGEST_PHRASE_CACHE_SIZE(self) -> int:
+        return self.ingest_phrase_cache_size
+
+    @property
+    def INGEST_CHUNK_CACHE_SIZE(self) -> int:
+        return self.ingest_chunk_cache_size
 
     @property
     def INGEST_HNSW_EF_INSERT(self) -> int:
