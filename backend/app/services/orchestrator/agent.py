@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import get_logger
 from app.models.conversation import Conversation, Message
 from app.services.llm import streamer as sse
+from app.services.orchestrator.guard import REFUSAL, looks_like_injection
 from app.services.orchestrator.llm_client import LLMClient
 from app.services.orchestrator.prompter import (
     SYSTEM_PROMPT,
@@ -363,6 +364,33 @@ async def run_turn(
         content=message,
     )
 
+    # Known prompt-injection shapes get a fixed refusal; the model is
+    # never asked (small local models obey these despite the prompt).
+    if looks_like_injection(message):
+        assistant = _persist_message(
+            session,
+            user_id=user_id,
+            conversation_id=conv.id,
+            role="assistant",
+            content=REFUSAL,
+        )
+        await session.commit()
+        await session.refresh(assistant)
+        return {
+            "conversation_id": str(conv.id),
+            "message": {
+                "id": str(assistant.id),
+                "seq": assistant.seq,
+                "role": "assistant",
+                "content": assistant.content,
+                "citations": [],
+                "used_tools": [],
+                "created_at": assistant.created_at,
+                "connector_id": None,
+                "model": None,
+            },
+        }
+
     # 2. Snapshot tool schemas
     tool_schemas = await tool_registry.select_subset(session, requested=tool_subset)
 
@@ -638,6 +666,25 @@ async def stream_turn(
         await session.flush()
 
         yield sse.run_started(run_id, conv.id)
+
+        # Same guard as run_turn: answer known injection shapes with a
+        # fixed refusal and never call the model.
+        if looks_like_injection(message):
+            msg_id = uuid.uuid4()
+            yield sse.text_message_start(msg_id)
+            for piece in _chunk_for_stream(REFUSAL):
+                yield sse.text_message_content(msg_id, piece)
+            yield sse.text_message_end(msg_id, citations=[], used_tools=[])
+            _persist_message(
+                session,
+                user_id=user_id,
+                conversation_id=conv.id,
+                role="assistant",
+                content=REFUSAL,
+            )
+            await session.commit()
+            yield sse.run_finished(run_id, finish_reason="stop")
+            return
 
         tool_schemas = await tool_registry.select_subset(session, requested=tool_subset)
 
