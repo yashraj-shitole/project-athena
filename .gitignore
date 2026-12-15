@@ -46,6 +46,8 @@ backend/uploads/
 logs/
 .env
 .env.*
+# Templates with no secrets are tracked.
+!.env.*.example
 
 # ---------- OS ----------
 Thumbs.db

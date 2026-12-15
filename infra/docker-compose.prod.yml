@@ -1,0 +1,104 @@
+# Project Athena — production override for a single server
+# (built for the Oracle Cloud Always Free Arm VM; see
+# docs/deployment/oracle-free-tier.md).
+#
+# Use it on top of the base file, with the production env file:
+#
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml \
+#       --env-file infra/.env.prod up -d --build
+#
+# scripts/prod/athena.sh wraps exactly that, so you rarely type it.
+#
+# What changes compared with the dev stack:
+#   * ATHENA_ENV=prod, so config.py refuses to start with placeholder
+#     secrets or localhost CORS origins. Every secret below is REQUIRED
+#     (`${VAR:?...}`): compose stops with a clear error if one is missing.
+#   * Caddy is the only public entry point (ports 80/443). It gets and
+#     renews a Let's Encrypt certificate for ATHENA_DOMAIN by itself and
+#     proxies to nginx. nginx, the API, Postgres, Redis and Ollama publish
+#     nothing on the public interface.
+#   * nginx uses infra/nginx-public.conf, which takes the client IP from
+#     Caddy and overwrites X-Forwarded-For, so a client cannot spoof its IP
+#     and dodge the login / register rate limits.
+#   * Ollama keeps the model loaded (OLLAMA_KEEP_ALIVE=-1): no cold load
+#     on the first chat after a quiet spell, and the VM's memory use stays
+#     above Oracle's idle-reclaim threshold.
+#   * Container logs are rotated so they can't fill the disk.
+#
+# Needs Docker Compose v2.24+ (for the `!reset` / `!override` tags).
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${ATHENA_POSTGRES_PASSWORD:?set ATHENA_POSTGRES_PASSWORD in infra/.env.prod}
+    logging: *default-logging
+
+  redis:
+    # Cache + rate-limit counters only; nothing here needs to survive a
+    # restart. Cap memory so a cache burst can't starve the API or Ollama.
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    logging: *default-logging
+
+  ollama:
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_NUM_PARALLEL: "1"
+    logging: *default-logging
+
+  ollama-pull:
+    logging: *default-logging
+
+  api:
+    environment:
+      ATHENA_ENV: prod
+      ATHENA_DATABASE_URL: postgresql+asyncpg://${ATHENA_POSTGRES_USER:-athena}:${ATHENA_POSTGRES_PASSWORD:?set ATHENA_POSTGRES_PASSWORD in infra/.env.prod}@postgres:5432/${ATHENA_POSTGRES_DB:-athena}
+      ATHENA_JWT_SECRET: ${ATHENA_JWT_SECRET:?set ATHENA_JWT_SECRET in infra/.env.prod}
+      ATHENA_CONNECTOR_KEY: ${ATHENA_CONNECTOR_KEY:?set ATHENA_CONNECTOR_KEY in infra/.env.prod}
+      ATHENA_CORS_ORIGINS: '["https://${ATHENA_DOMAIN:?set ATHENA_DOMAIN in infra/.env.prod}"]'
+      ATHENA_ADMIN_EMAILS: ${ATHENA_ADMIN_EMAILS:-[]}
+      ATHENA_LOG_LEVEL: ${ATHENA_LOG_LEVEL:-INFO}
+    # Direct API access stays loopback-only (handy for curl over SSH).
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    logging: *default-logging
+
+  nginx:
+    volumes:
+      - ./nginx-public.conf:/etc/nginx/conf.d/default.conf:ro
+    # Not public: Caddy reaches nginx over the compose network. The
+    # loopback port is only for checks from the server itself.
+    ports: !override
+      - "127.0.0.1:8080:80"
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: athena-caddy
+    depends_on:
+      - nginx
+    environment:
+      ATHENA_DOMAIN: ${ATHENA_DOMAIN:?set ATHENA_DOMAIN in infra/.env.prod}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in infra/.env.prod}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates live here. Keep this volume: losing it means asking
+      # Let's Encrypt for new certificates, which is rate-limited.
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  caddy_data:
+  caddy_config:
