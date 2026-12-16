@@ -5,6 +5,19 @@ on:
     - cron: "17 3 * * *"  # 03:17 UTC daily
   workflow_dispatch:        # allow manual trigger
 
+# Same settings as ci.yml. Without them the api refuses to start
+# (placeholder ATHENA_JWT_SECRET, no ATHENA_CONNECTOR_KEY) and every
+# benchmark fails with "All connection attempts failed".
+env:
+  ATHENA_ENV: ci
+  ATHENA_LOG_LEVEL: WARNING
+  ATHENA_JWT_SECRET: ci-test-secret-do-not-use-in-prod
+  ATHENA_CONNECTOR_KEY: "ci-fernet-test-key"
+  ATHENA_DATABASE_URL: postgresql+asyncpg://athena:athena@localhost:5432/athena
+  ATHENA_REDIS_URL: redis://localhost:6379/0
+  ATHENA_OLLAMA_URL: http://localhost:11434
+  ATHENA_OLLAMA_MODEL: qwen2.5:1.5b-instruct
+
 jobs:
   perf:
     runs-on: ubuntu-latest
@@ -37,13 +50,23 @@ jobs:
             sleep 3
           done
           docker exec ${{ job.services.ollama.id }} ollama pull qwen2.5:1.5b-instruct
-      - name: Start api
+      - name: Apply schema
         run: |
-          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 &
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if curl -fsS http://localhost:8000/health; then break; fi
+          PGPASSWORD=athena psql -h localhost -U athena -d athena -f infra/init.sql || true
+      - name: Start api
+        env:
+          # The benchmarks and the load test register and log in many users
+          # from one IP; the default caps (3 and 10 per minute) are for prod.
+          ATHENA_RATE_LIMIT_REGISTER_PER_MIN: "1000"
+          ATHENA_RATE_LIMIT_LOGIN_PER_MIN: "1000"
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 > "$RUNNER_TEMP/api.log" 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:8000/health; then exit 0; fi
             sleep 3
           done
+          echo "api did not become healthy"; exit 1
       - name: Performance benchmarks
         run: |
           cd testing && python -m pytest workflows/performance -ra --tb=short \
@@ -54,7 +77,11 @@ jobs:
           cd testing && locust -f workflows/performance/locustfile.py \
             --host=http://localhost:8000 --headless -u 50 -r 10 -t 120s \
             --csv=reports/locust
+      - name: Show api log
+        if: failure()
+        run: tail -n 300 "$RUNNER_TEMP/api.log" || true
       - name: Upload perf artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-perf
