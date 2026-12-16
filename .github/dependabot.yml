@@ -7,6 +7,11 @@ updates:
     groups:
       backend-deps:
         patterns: ["*"]
+    ignore:
+      # numpy 2.5 needs Python 3.12; the backend and CI run on 3.11.
+      # Remove this once the backend moves to Python 3.12.
+      - dependency-name: "numpy"
+        versions: [">=2.5"]
     open-pull-requests-limit: 5
 
   - package-ecosystem: "npm"
