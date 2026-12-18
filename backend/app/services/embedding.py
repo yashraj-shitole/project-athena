@@ -141,7 +141,10 @@ class OnnxEncoder:
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         cpu = os.cpu_count() or 4
-        opts.intra_op_num_threads = max(1, cpu // max(1, resolve_embed_workers()))
+        threads = settings.embedding_threads
+        if not threads or threads <= 0:
+            threads = cpu // max(1, resolve_embed_workers())
+        opts.intra_op_num_threads = max(1, threads)
         opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(
             fetch(onnx_file), sess_options=opts, providers=["CPUExecutionProvider"]

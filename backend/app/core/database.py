@@ -169,3 +169,36 @@ async def get_db() -> AsyncIterator[AsyncSession]:
     """FastAPI dependency: a session that auto-closes (RLS set by route via get_user_db)."""
     async with SessionLocal() as session:
         yield session
+
+
+async def rls_bypass_warning() -> str | None:
+    """Return a warning when the app's database role skips row-level security.
+
+    Superusers and roles with BYPASSRLS ignore every RLS policy, FORCE
+    or not, so one user could read another's documents and chats. Some
+    hosted Postgres services give their default role BYPASSRLS (Neon's
+    console-created roles, for example), so the app should connect as a
+    role made with plain ``CREATE ROLE``. Best effort: returns None on
+    SQLite or when the check itself fails.
+    """
+    if engine.dialect.name != "postgresql":
+        return None
+    try:
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT current_user, rolsuper, rolbypassrls "
+                        "FROM pg_roles WHERE rolname = current_user"
+                    )
+                )
+            ).first()
+    except Exception:  # noqa: BLE001
+        return None
+    if row is not None and (row[1] or row[2]):
+        return (
+            f"database role {row[0]!r} bypasses row-level security; users can "
+            "see each other's data. Connect as a role created with plain "
+            "CREATE ROLE (no SUPERUSER, no BYPASSRLS)."
+        )
+    return None

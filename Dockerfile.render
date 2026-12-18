@@ -1,0 +1,111 @@
+# Project Athena: one-container image for Render's free web service.
+#
+# Render's free instance has 512 MB of RAM and 0.1 CPU, and runs a single
+# container with no nginx in front. So this image differs from the
+# multi-stage Dockerfile used with docker-compose:
+#
+#   * No PyTorch. Embeddings run the same all-MiniLM-L6-v2 model on ONNX
+#     Runtime (ATHENA_EMBEDDING_BACKEND=onnx), which gives the same vectors
+#     in a fraction of the memory. See backend/requirements-render.txt.
+#   * No Ollama. Chat goes through a shared External Model Connector
+#     (for example Google Gemini) that an admin adds in the app.
+#   * The API also serves the built React app (ATHENA_FRONTEND_DIST), so
+#     the site and the API share one origin and one domain.
+#
+# render.yaml builds this file. See docs/deployment/render-free.md.
+
+# syntax=docker/dockerfile:1.7
+ARG PY_VERSION=3.11
+ARG NODE_VERSION=20
+
+# ---------------------------------------------------------------------------
+# web: build the React app
+# ---------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS web
+WORKDIR /app
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# deps: Python packages in a virtualenv, plus the baked model files
+# ---------------------------------------------------------------------------
+FROM python:${PY_VERSION}-slim AS deps
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential gcc libpq-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN python -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+COPY backend/requirements-render.txt /tmp/requirements-render.txt
+RUN pip install -r /tmp/requirements-render.txt
+
+# Bake the embedding model and the tokenizer table into the image, so a
+# cold start needs no network. Unlike the compose image these downloads
+# are required: this image has no PyTorch fallback.
+ENV HF_HOME=/opt/hf-cache \
+    TIKTOKEN_CACHE_DIR=/opt/tiktoken-cache
+RUN python -c "from huggingface_hub import hf_hub_download as d; \
+[d('sentence-transformers/all-MiniLM-L6-v2', f) for f in \
+('onnx/model.onnx', 'tokenizer.json', 'sentence_bert_config.json', 'tokenizer_config.json')]"
+RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+
+# ---------------------------------------------------------------------------
+# runtime
+# ---------------------------------------------------------------------------
+FROM python:${PY_VERSION}-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONHASHSEED=random \
+    PATH=/opt/venv/bin:$PATH \
+    HF_HOME=/opt/hf-cache \
+    TIKTOKEN_CACHE_DIR=/opt/tiktoken-cache \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+# libpq for psycopg2 at runtime (the wheels bundle it, but keep it cheap
+# and explicit); curl for a manual health check from a Render shell.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libpq5 curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 athena \
+ && useradd --uid 1000 --gid athena --shell /bin/bash --create-home athena
+
+COPY --from=deps /opt/venv /opt/venv
+COPY --from=deps --chown=athena:athena /opt/hf-cache /opt/hf-cache
+COPY --from=deps --chown=athena:athena /opt/tiktoken-cache /opt/tiktoken-cache
+COPY --from=web --chown=athena:athena /app/dist /app/frontend-dist
+COPY --chown=athena:athena backend/ /app/backend/
+RUN mkdir -p /app/storage && chown athena:athena /app/storage
+
+# Defaults that fit the free instance. Secrets and per-deploy values
+# (database, Redis, keys, origins) come from render.yaml / the dashboard.
+#   * one embed worker, one ONNX thread and small batches keep peak memory
+#     near 370 MB while a document is being indexed;
+#   * smaller vector caches (the defaults would use about 110 MB);
+#   * a smaller Postgres work_mem request for Neon's small free compute.
+# Uploaded files live in /app/storage, which Render's free plan wipes on
+# every deploy and restart; the parsed chunks stay in Postgres.
+ENV ATHENA_EMBEDDING_BACKEND=onnx \
+    ATHENA_EMBEDDING_THREADS=1 \
+    ATHENA_INGEST_EMBED_WORKERS=1 \
+    ATHENA_INGEST_EMBED_BATCH_SIZE=8 \
+    ATHENA_INGEST_PHRASE_CACHE_SIZE=10000 \
+    ATHENA_INGEST_CHUNK_CACHE_SIZE=2000 \
+    ATHENA_INGEST_MAINTENANCE_WORK_MEM=64MB \
+    ATHENA_DB_POOL_SIZE=5 \
+    ATHENA_OLLAMA_ENABLED=false \
+    ATHENA_FRONTEND_DIST=/app/frontend-dist \
+    ATHENA_STORAGE_DIR=/app/storage
+
+WORKDIR /app/backend
+USER athena
+EXPOSE 10000
+
+# Render sets PORT (10000 by default) and terminates TLS in front of the
+# container, so trust its X-Forwarded-* headers.
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers --forwarded-allow-ips='*' --no-server-header"]

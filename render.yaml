@@ -1,0 +1,52 @@
+# Render Blueprint for Project Athena on free services.
+#
+# One free Docker web service runs the API and serves the React app.
+# The database (Neon), cache (Upstash Redis) and chat model (Google
+# Gemini, added in the app as a shared connector) are separate free
+# services. Step-by-step guide: docs/deployment/render-free.md.
+#
+# Values marked `sync: false` are asked for once when you create the
+# Blueprint in the Render dashboard; they are never stored in this repo.
+
+services:
+  - type: web
+    name: athena
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Turns on the production checks (strong secrets, no localhost
+      # origins). Note the name: ATHENA_ENVIRONMENT, not ATHENA_ENV.
+      - key: ATHENA_ENVIRONMENT
+        value: prod
+      # Signs login tokens. Render generates a random value once.
+      - key: ATHENA_JWT_SECRET
+        generateValue: true
+      # Fernet key that encrypts connector API keys (the Gemini key) at
+      # rest. Generate it yourself; see the guide.
+      - key: ATHENA_CONNECTOR_KEY
+        sync: false
+      # Neon, direct (non-pooled) connection, as the athena_app role:
+      # postgresql+asyncpg://athena_app:PASSWORD@ep-....aws.neon.tech/neondb?ssl=require
+      - key: ATHENA_DATABASE_URL
+        sync: false
+      # Upstash Redis, TLS: rediss://default:PASSWORD@....upstash.io:6379
+      - key: ATHENA_REDIS_URL
+        sync: false
+      # JSON list. Same-origin calls don't need it; list the public URL.
+      - key: ATHENA_CORS_ORIGINS
+        value: '["https://athena.remotelab.live"]'
+      # JSON list of admin emails (can add the shared Gemini connector).
+      - key: ATHENA_ADMIN_EMAILS
+        sync: false
+      # JSON list of emails allowed to sign up. Keeps strangers from
+      # using your Gemini quota. Leave as [] only if you want open sign-up.
+      - key: ATHENA_REGISTRATION_ALLOWLIST
+        sync: false
+      # Check connector health every 5 minutes instead of every minute.
+      - key: ATHENA_CONNECTOR_HEALTH_INTERVAL_S
+        value: "300"

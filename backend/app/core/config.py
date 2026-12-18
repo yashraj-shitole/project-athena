@@ -5,7 +5,7 @@ import math
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -88,6 +88,11 @@ class Settings(BaseSettings):
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:1.5b-instruct"
     ollama_timeout: float = 60.0
+    # Set false when no built-in Ollama runs next to the API (for
+    # example the free Render deployment, where chat goes through a
+    # shared External Model Connector such as Gemini). /health then
+    # skips the Ollama probe instead of reporting "degraded".
+    ollama_enabled: bool = True
 
     # ---- Token budget (NFR-17) ----
     # The total prompt budget the prompter assembles towards. The Phase-1
@@ -113,6 +118,10 @@ class Settings(BaseSettings):
 
     # ---- Storage ----
     storage_dir: Path = Path("./storage")
+    # Built SPA (the frontend's `dist/`) to serve from the API itself,
+    # for single-service hosts without nginx (Dockerfile.render). Unset
+    # (the default) keeps the API JSON-only, as behind nginx.
+    frontend_dist: Optional[Path] = None
     upload_max_bytes: int = 25 * 1024 * 1024  # 25MB default
     upload_allowed_types: List[str] = Field(
         default_factory=lambda: [
@@ -138,6 +147,12 @@ class Settings(BaseSettings):
     # changes the vectors slightly).
     embedding_backend: str = "torch"
     embedding_onnx_file: str = "onnx/model.onnx"
+    # ONNX Runtime intra-op threads per encode. 0 = auto (cpu_count
+    # split across the embed workers). Set it on hosts whose CPU quota
+    # is far below the CPU count Python sees (containers on shared
+    # hosts, such as Render's free 0.1 CPU instance), where the auto
+    # value would start more threads than the quota can run.
+    embedding_threads: int = 0
     keyword_min_sim: float = 0.15  # cosine threshold for keyword on-topic filter
     # Size of the per-batch embed + keyword-encoder + COPY window.
     # 64 chunks × ~300 tokens ≈ 19k tokens per encoder forward pass —
@@ -242,6 +257,11 @@ class Settings(BaseSettings):
     # the admin-only endpoints are disabled (403) so a fresh deploy does
     # not expose tool mutation to every authenticated user.
     admin_emails: List[str] = Field(default_factory=list)
+    # Who may create an account. Empty (the default) leaves sign-up
+    # open. On a public deployment that shares one model key (for
+    # example a Gemini connector), list the addresses that may sign
+    # up; anyone else gets the same generic refusal as a duplicate.
+    registration_allowlist: List[str] = Field(default_factory=list)
 
     # ---- CORS ----
     # H-21 (High) — each entry is regex-validated by the
@@ -264,6 +284,15 @@ class Settings(BaseSettings):
     # cycle. Keeps the loop from saturating the event loop on a large
     # user base.
     connector_health_max_per_cycle: int = 20
+
+    @field_validator("frontend_dist", mode="before")
+    @classmethod
+    def _empty_frontend_dist_is_off(cls, v):
+        # An empty ATHENA_FRONTEND_DIST means "off", not Path("") (the
+        # current directory).
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
 
     @field_validator("storage_dir", mode="before")
     @classmethod
