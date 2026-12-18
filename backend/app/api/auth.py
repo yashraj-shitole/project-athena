@@ -203,6 +203,12 @@ async def register(payload: UserCreate, session: AnonDbSession) -> User:
     and the storage are case-consistent.
     """
     email = payload.email.lower()
+    allow = {e.strip().lower() for e in get_settings().registration_allowlist if e.strip()}
+    if allow and email not in allow:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unable to register with those credentials.",
+        )
     existing = await session.execute(select(User).where(User.email == email))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(

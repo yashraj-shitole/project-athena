@@ -102,9 +102,12 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # resources can still load without credentials.
         response.headers["Cross-Origin-Embedder-Policy"] = "credentialless"
 
-        # CSP — prod is strict; dev allows Vite's HMR and inline.
-        response.headers["Content-Security-Policy"] = (
-            _CSP_PROD if is_prod else _CSP_DEV
-        )
+        # CSP — prod is strict; dev allows Vite's HMR and inline. A
+        # route that sets its own policy keeps it (the SPA fallback in
+        # main.py does, to match nginx's policy for the static app).
+        if "content-security-policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = (
+                _CSP_PROD if is_prod else _CSP_DEV
+            )
 
         return response

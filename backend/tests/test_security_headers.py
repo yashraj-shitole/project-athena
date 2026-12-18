@@ -92,3 +92,27 @@ def test_csp_prod_stricter_than_dev(monkeypatch, client):
     # prod CSP must NOT contain 'unsafe-inline' or 'unsafe-eval'
     assert "'unsafe-inline'" not in csp
     assert "'unsafe-eval'" not in csp
+
+
+def test_route_csp_is_kept(monkeypatch):
+    """A route that sets its own CSP (the SPA's index.html) keeps it;
+    every other response still gets the middleware's policy."""
+    from fastapi.responses import PlainTextResponse
+
+    from app.core import config as config_module
+
+    config_module.get_settings.cache_clear()  # type: ignore[attr-defined]
+    app = FastAPI()
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.get("/own")
+    async def own():
+        return PlainTextResponse("x", headers={"Content-Security-Policy": "default-src 'none'"})
+
+    @app.get("/plain")
+    async def plain():
+        return {"ok": True}
+
+    c = TestClient(app)
+    assert c.get("/own").headers["Content-Security-Policy"] == "default-src 'none'"
+    assert "default-src 'self'" in c.get("/plain").headers["Content-Security-Policy"]

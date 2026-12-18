@@ -44,7 +44,12 @@ async def health() -> dict:
         out["status"] = "degraded"
         out["checks"]["redis"] = {"ok": False, "error": str(exc)}
 
-    # LLM (Ollama)
+    # LLM (Ollama). Skipped when no built-in Ollama is deployed (chat
+    # then runs on a shared External Model Connector, which the
+    # connector health probe watches instead).
+    if not _settings.ollama_enabled:
+        out["checks"]["llm"] = {"ok": True, "ollama": "disabled"}
+        return out
     t0 = time.perf_counter()
     try:
         client = get_ollama()

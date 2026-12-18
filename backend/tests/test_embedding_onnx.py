@@ -135,3 +135,36 @@ def test_onnx_backend_falls_back_to_torch(monkeypatch, tmp_path):
         assert loaded["name"] == str(tmp_path / "no-such-model")
     finally:
         embedding._model = None
+
+
+@pytest.mark.parametrize("setting, expected", [(2, 2), (0, None)])
+def test_onnx_thread_setting(monkeypatch, tmp_path, setting, expected):
+    """``embedding_threads`` pins ONNX Runtime's intra-op threads; 0 keeps
+    the automatic cpu_count split."""
+    ort = pytest.importorskip("onnxruntime")
+    from tokenizers import Tokenizer, models as tmodels
+
+    vocab = {"[PAD]": 0, "[UNK]": 1}
+    Tokenizer(tmodels.WordPiece(vocab, unk_token="[UNK]")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    (tmp_path / "onnx").mkdir()
+    (tmp_path / "onnx" / "model.onnx").write_bytes(b"")
+
+    seen = {}
+
+    class FakeSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            seen["threads"] = sess_options.intra_op_num_threads
+
+        def get_inputs(self):
+            return []
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    monkeypatch.setattr(settings, "embedding_threads", setting, raising=False)
+    monkeypatch.setattr(settings, "ingest_embed_workers", 1, raising=False)
+    embedding.OnnxEncoder(str(tmp_path), "onnx/model.onnx")
+    import os
+
+    want = expected if expected is not None else max(1, os.cpu_count() or 4)
+    assert seen["threads"] == want

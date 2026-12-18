@@ -30,13 +30,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     log.info(
         "app.start",
         env=settings.environment,
-        model=settings.ollama_model,
+        model=settings.ollama_model if settings.ollama_enabled else "connector",
         budget=settings.token_budget,
     )
     # Phase F: start the background health probe. The probe walks
     # every enabled connector and pings the upstream; the loop is
     # a single asyncio task (no apscheduler) that respects the
     # configured interval.
+    from app.core.database import rls_bypass_warning
+
+    warning = await rls_bypass_warning()
+    if warning:
+        log.warning("db.rls_bypassed", detail=warning)
     await start_probe()
     try:
         yield
@@ -109,13 +114,21 @@ app.include_router(health.router)  # /health, /model (no /api prefix — matches
 app.include_router(health.router, prefix="/api")
 
 
-@app.get("/")
-async def root() -> JSONResponse:
-    return JSONResponse(
-        {
-            "name": "Project Athena",
-            "version": "1.0.0",
-            "docs": "/docs",
-            "health": "/health",
-        }
-    )
+if _settings.frontend_dist is not None:
+    # Single-service deploys (Dockerfile.render) serve the built React
+    # app from here; registered last so every API route wins.
+    from app.core.spa import mount_spa
+
+    mount_spa(app, _settings.frontend_dist)
+else:
+
+    @app.get("/")
+    async def root() -> JSONResponse:
+        return JSONResponse(
+            {
+                "name": "Project Athena",
+                "version": "1.0.0",
+                "docs": "/docs",
+                "health": "/health",
+            }
+        )
